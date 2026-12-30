@@ -11,7 +11,11 @@
 - **P2 离线与模拟通过**：新增 `test_topic_revisions_and_evidence_query_filter` 及 `test_plugin.mjs` 上下文重负载检查点测试。验证 `topic_revisions` 保留并去重后续用户约束、固定 `version` 的 `query` 与 `opposing_only` 检索（不返回 `base_version`）、以及总出站上下文 ≥ 120,000 字符且存在未提交来源时提前触发提交检查点。默认 256k 窗口自然长会话尚未实测。
 - **P3 离线与模拟通过**：`test_plugin.mjs` 扩展覆盖 `last_checked_id`、`unchecked_candidates`（C3 显式标注）、`candidate_audits`（C0–C3 对称程序核对）、每轮 `reject_reason`，以及深度复查第 1 轮后遇瞬时异常中断、用相同 `request_id` 从 SQLite `review_journal` 断点续跑并完成选择（`resumed_from_round=1`）。
 - **P4 离线与基准通过**：新增 `test_duplicate_paper_read_hint_and_wal_mode`，启用 SQLite WAL、`synchronous=NORMAL`、`busy_timeout=15000`；`benchmark_local.py`（1,000 来源、250 证据、21 版本）中位数：`commit` 30.22 ms、`resume` 6.18 ms、`latest` 7.29 ms、`evidence` 6.50 ms、`query` 6.93 ms、`unlinked` 5.59 ms。
-- **真实本地模型测试受阻（尚未验收）**：本机 TUI 中 `magpie` 本地模型服务正常可用，但在当前 Agent 沙盒内执行 `opencode --standalone run` 时进程停在子进程 `serve --stdio --port 0`（`--print-logs` 仅输出该启动日志，240s 未发出 `model.request`）。按约束中止并清理临时目录，未切换模型或修改全局配置。需在本机非沙盒终端运行 `--dsers-synth`、`--two-papers` 与 `--deep`。
+- **真实本地模型测试（2026-12-30，本机 PowerShell 实测，严格使用 `magpie/group/local-origin-qwen4-35b-a3b#xhigh`）**：
+  1. **`--dsers-synth`（通过，684.7 秒）**：29/29 主请求与 29/29 助手记录全部匹配指定路由；`context_ms=4.97 ms`（32 条消息）。产生 v1–v4，**4/4 数值引文全部完成结构化绑定（`bound=4`）**，证明真实模型可用新增的 Markdown `table_header`、无量纲 `dimensionless` 与科学计数法完成绑定；但过程出现 9 次提交拒绝（其中 8 次归类为 `other`）、1 次工具错误及末轮额外失败提交导致 `last idle` 报 `uncommitted`，暴露出提交拒绝原因分类不全与提示过重问题。
+  2. **`--two-papers`（两轮完成，366.5 秒 + 320.6 秒）**：24/24 主请求与 24/24 助手记录全部匹配指定路由；`context_ms=2.69 ms`（15 条）与 `4.95 ms`（32 条）。第 1 轮 v1 `matched`（2 处引文、0 `issues`、0 `flags`），2 条数字证据未绑定但均正确填写 `unbound_reason`（`unbound_no_reason=0`）；拒绝轨迹明确暴露真实 PDF 首页绑定瓶颈：`['统计','单行']`（双栏摘要常跨 3 行以上，当前仅放行 2 行）、`['metric']`、`['数值']`（摘要同句常含其他上下文数字）。第 2 轮重启后从 v1 续至 v3，原证据 2/2 保留，新增配套 MD 证据至 3 条（`unbound_no_reason=0`）、1 条冲突、7 项待查；末轮 `last idle` 有 1 项 `issues`（非错页、非引文不匹配）。
+  3. **`--deep`（严格验收通过，66.7 秒 + 172.1 秒）**：7/7 主请求、7/7 `generate` 辅助请求与 7/7 助手记录全部匹配指定路由；`context_ms=2.40 ms` / `3.31 ms`。研究轮 0 拒绝产生 v1（1/1 绑定、0 `issues`）。深度复查轮报告 `reviewed`、v1、7 次调用、`verdict=uncertain`、`last_checked_id=C2`、`unchecked_candidates=['C3']`、`candidates=['C0','C2','C3']`、`selection_attempts=1`、`resumed_from_round=0`、选 `C3`、`fallback=False`、`verification_passed=False`；第 1 轮 C1 因缺少右引号后 `[E编号]` 被程序拒绝并输出具体 `reject_reason`，未进入候选池。
+  4. **路由观测补充**：本机实测期间发现 `ichnia.js` 动态增删 `event.tools`、改写 `event.system` 及原地折叠历史消息会导致 KV Cache 从 99.9% 跌至 0.00% / 66.17%（首字耗时由 0.68 秒飙升至 26 秒 / 11 秒），已建 GitHub Issue #1 跟踪。默认 256k 窗口自然长会话压缩与 4–6 篇多论文综合研究尚未实测。
 
 ## 上一轮续研开发与验收
 
