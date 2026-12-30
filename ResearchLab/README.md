@@ -96,6 +96,8 @@ Markdown 的 `inline_powers` 最多提示 3 处行内公式及其紧邻的摩尔
 
 检测限和定量限的判据填 `limit_definition`，与 `statistic` 分开。虚构例句 `The dSERS assay for RNA-X in serum at 5 nM achieved an LOD of 2.0 fM (S/N = 3).` 中，`concentration` 为 `5 nM`，`value` 为 `2.0`，`unit` 为 `fM`，`limit_definition` 为 `S/N = 3`。只接受结果后紧邻的括号判据或同一 Markdown 行的唯一判据列，支持 `S/N`、`SNR` 等号阈值与 `3σ/slope` 这类公式。实验浓度须另有明示，保留完整数值和单位。未覆盖的句式或公式保留原文待查，勿改写以适配提示。
 
+上例与 `For RNA-X in serum at 5 nM, dSERS yielded an LOD of 2.0 fM.` 这两类短句能按位置核对 `analyte=RNA-X`、`matrix=serum` 和 `method=dSERS`。其他句式仍需人工核对角色。Markdown 表格中的分项字段须照录对应列的完整单元格；缺方法列时请留空，不能借用基质列。正文的 `n=4` 或表格唯一的 `n`、`Sample size`、`样本量` 列只能确定数量。填写 `replicate_type` 还需明确短语（如 `technical replicates`）或唯一的 `Replicate type`、`重复类型` 等列。否定、混合类型和含义不明的描述保留原文待查，类型可省略或填 `unspecified`。
+
 `comparison.needs_recheck` 列出按当前规则无法复核的历史绑定，旧快照仍保留，比较时排除。`comparison_gaps` 提醒检查方法、单位、对照或误差类型等缺失或不同的字段。跨文件矩阵逐行列 `observation_id` 和 `not_recorded`，后者只说明本条记录未填写或未定义，须核实字段是否适用及原文是否另有说明。`reported_field_counts` 按作者报告值统计字段覆盖；`reported_gaps` 按对象、基质或场景、方法、适用的实验浓度和判据列出缺项编号。只能从同一引文补录，缺项本身不构成反例。
 
 `opposing_records` 统计已标反证的不同证据编号数。`opposing_groups` 按路径、配套文件或 URL 归组并保留每个编号；`opposing_documents` 是组数，`opposing_primary_documents` 只计其中含本地 `primary_study` 反证的组。仍须逐条核对和引用，角色与分组都不能证明独立实验数。矩阵最多显示 40 行，注意 `matrix_total` 和 `matrix_truncated`，上述计数覆盖全部记录。

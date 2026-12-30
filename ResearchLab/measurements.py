@@ -23,7 +23,8 @@ SCHEMA = dict(type='object', additionalProperties=False,
                    'replicate_type': dict(enum=['independent', 'technical', 'biological', 'unspecified'], type='string')})
 SCHEMA['properties']['condition']['description'] = '逐字复制实验组或材料名；表格取一个条件单元格。不要包含指标、结果或样本量。'
 SCHEMA['properties']['metric']['description'] = '逐字复制原文中的指标名称，勿翻译或自造缩写。均值、误差、单位另填。'
-SCHEMA['properties']['n']['description'] = '仅填写 n= 之后的正整数字符串，不带 n=。'
+SCHEMA['properties']['n']['description'] = '仅填写 n= 之后或唯一的样本量列中的正整数字符串，不带 n=。'
+SCHEMA['properties']['replicate_type']['description'] = '须有明确重复实验短语或唯一重复类型列。不能从 n、独立性讨论或普通形容词推断。'
 SCHEMA['properties']['limit_definition']['description'] = '只照录紧跟 LOD/LOQ 结果的括号判据（如 S/N = 3、3σ/slope）或同一行 Criterion 列，不能用 statistic 代替。'
 SCHEMA['properties']['concentration']['description'] = '另行明示的实验浓度，保留完整数值和单位。不能把检测限数值再当作实验浓度。'
 
@@ -45,10 +46,12 @@ EXTRA_STAT_LABELS = {
     'AUC': r'\b(?:AUC|AUROC)\b', 'R2': r'\bR(?:²|\^2|2)\b', 'r': r'\br\b|相关系数',
 }
 REPLICATE_LABELS = {
-    'independent': r'\bindependent\b|独立重复|独立样本|独立实验',
-    'biological': r'\bbiological\b|生物学重复',
-    'technical': r'\btechnical\b|技术重复',
+    'independent': r'\bindependent (?:replicates?|samples?|experiments?)\b|独立重复|独立样本|独立实验',
+    'biological': r'\bbiological replicates?\b|生物学重复',
+    'technical': r'\btechnical replicates?\b|技术重复',
 }
+REPLICATE_COLUMNS = ('replicate type', 'replicate_type', '重复类型', '重复实验类型')
+SAMPLE_COLUMNS = ('n', 'sample size', '样本量')
 COMPARATOR_PATTERNS = {
     '<': r'<', '<=': r'(?:<=|≤)', '>': r'>', '>=': r'(?:>=|≥)', '~': r'[~∼]', '≈': r'≈',
 }
@@ -257,25 +260,49 @@ def _limit_phrases(source):
                               value=mark['value'], unit=mark['unit'])
 
 
-ASSAY_RESULT = re.compile(
-    r'(?:The )?(?P<method>dSERS|SERS|Raman) assay for (?P<analyte>[a-zA-Z][\w@+-]*) in '
-    r'(?P<matrix>(?:\d+(?:\.\d+)?% )?(?:human )?(?:serum|plasma|blood|urine|water|buffer|PBS))'
-    rf'(?: at (?P<concentration>{CONCENTRATION.pattern}))? (?:achieved|showed|had) (?:an? )?'
+ASSAY_SAMPLE = (r'(?P<analyte>[a-zA-Z][\w@+-]*) in '
+                r'(?P<matrix>(?:\d+(?:\.\d+)?% )?(?:human )?(?:serum|plasma|blood|urine|water|buffer|PBS))'
+                rf'(?: at (?P<concentration>{CONCENTRATION.pattern}))?')
+ASSAY_METHOD = r'(?P<method>dSERS|SERS|Raman)'
+ASSAY_RESULT = (
+    r' (?:achieved|showed|had|yielded) (?:an? )?'
     r'(?P<metric>LOD|LOQ|limit of detection|limit of quantification|detection limit) of '
     r'(?P<value>[^();|]{1,60}?)\s*(?P<unit>[fpnuµμm]?M|[fpnuµμm]?g/[mµμu]?L)'
     rf'(?: \((?P<limit_definition>{CRITERION.pattern})\))?'
-    r'(?: \(n=(?P<n>\d+)(?:, (?P<replicate_type>independent|technical|biological) replicates)?\))?\.?')
+    r'(?: \(n\s*=\s*(?P<n>\d+)(?:, (?P<replicate_type>independent|technical|biological) replicates)?\))?\.?')
+ASSAYS = (re.compile(r'(?:The )?' + ASSAY_METHOD + ' assay for ' + ASSAY_SAMPLE + ASSAY_RESULT),
+          re.compile('For ' + ASSAY_SAMPLE + ', ' + ASSAY_METHOD + ASSAY_RESULT))
+
+
+def assay_fields(text):
+    for pattern in ASSAYS:
+        if match := pattern.fullmatch(text):
+            return {key: value for key, value in match.groupdict().items() if value}
+
+
+def replicate_label(text, *, column=False):
+    if column:
+        return next((key for key, pattern in REPLICATE_LABELS.items()
+                     if text.casefold() == key or re.fullmatch(pattern, text, re.I)), None)
+    # A lone adjective, negation or multiple kinds cannot identify the replicate design.
+    if re.search(r'\b(?:not|no|non|without|neither|nor|unknown|unclear|unspecified)\b|非|不|未|无|没有|[?？]', text, re.I):
+        return None
+    if len(re.findall(r'\b(?:technical|independent|biological)\b|独立|生物学|技术', text, re.I)) != 1:
+        return None
+    return next((key for key, pattern in REPLICATE_LABELS.items() if re.search(pattern, text, re.I)), None)
 
 
 def table_conditions(names, cells, metric):
     """Only fields explicitly named by a unique column in this table."""
     fields = {}
     for key, aliases in [('method', ('method', '方法')), ('concentration', ('concentration', '浓度')),
-                         ('n', ('n', 'sample size', '样本量')), ('limit_definition', CRITERION_COLUMNS)]:
+                         ('n', SAMPLE_COLUMNS), ('replicate_type', REPLICATE_COLUMNS), ('limit_definition', CRITERION_COLUMNS)]:
         indices = [i for i, h in enumerate(names) if h in aliases]
         if len(indices) != 1:
             continue
         cell = cells[indices[0]]
+        if key == 'replicate_type':
+            cell = replicate_label(cell, column=True)
         if key == 'limit_definition' and (not LIMIT.search(metric) or not CRITERION.fullmatch(cell)):
             continue
         if key == 'concentration' and not CONCENTRATION.fullmatch(cell):
@@ -320,28 +347,31 @@ def field_hints(source):
                 continue
             columns = split_pipe_row(header)
             names = [h.casefold() for h in columns]
-            if len(columns) != len(cells) or names.count('analyte') != 1 or names.count('matrix') != 1:
+            analytes = [i for i, name in enumerate(names) if name in ('analyte', '分析物')]
+            matrices = [i for i, name in enumerate(names) if name in ('matrix', '基质')]
+            if len(columns) != len(cells) or len(analytes) != 1 or len(matrices) != 1:
                 continue
-            analyte = cells[names.index('analyte')]
+            analyte = cells[analytes[0]]
             for col, cell in zip(columns, cells):
                 label = re.fullmatch(r'(LOD|LOQ|RSD|Recovery)\s*\(([^()]+)\)', col)
                 if label and re.fullmatch(NUM, cell):
                     fields = table_conditions(names, cells, label[1])
                     offer(line, table_header=header, condition=analyte, analyte=analyte,
-                          matrix=cells[names.index('matrix')], metric=label[1], unit=label[2], value=cell, **fields)
+                          matrix=cells[matrices[0]], metric=label[1], unit=label[2], value=cell, **fields)
                     break
             continue
         header = None
-        if not re.search(r' {4,}|\t', line) and (assay := ASSAY_RESULT.fullmatch(line)):
-            fields = {key: value for key, value in assay.groupdict().items() if value}
+        if not re.search(r' {4,}|\t', line) and (fields := assay_fields(line)):
             offer(line, condition=fields['analyte'], **fields)
             continue
         # Only explicit group, statistic, error type and sample size; never infer SD from ±.
         stats = re.fullmatch(rf'(Group [\w-]+) ([\w -]+?) (mean|median) ({NUM})\s*±\s*({NUM})\s*'
-                             rf'({UNIT_TOKENS})\s*\((SD|SE|SEM)\)\s*n\s*=\s*(\d+)\.?', line)
+                             rf'({UNIT_TOKENS})\s*\((SD|SE|SEM)\)\s*n\s*=\s*(\d+)'
+                             r'(?:, (independent|technical|biological) replicates)?\.?', line)
         if stats:
             offer(line, condition=stats[1], metric=stats[2], statistic=stats[3], value=stats[4],
-                  error=stats[5], unit=stats[6], error_type='SD' if stats[7] == 'SD' else 'SE', n=stats[8])
+                  error=stats[5], unit=stats[6], error_type='SD' if stats[7] == 'SD' else 'SE', n=stats[8],
+                  **({'replicate_type': stats[9]} if stats[9] else {}))
             continue
         ef = re.fullmatch(r'([\w@.+/-]+ substrate) (?:exhibited|showed|had) an EF of (.+?) for ([\w-]+) at '
                           rf'({NUM}\s*[fpnuµμm]?M)\.?', line)
@@ -411,8 +441,18 @@ def validate(row, source):
             raise ValueError(f'{k} 不应包含误差、样本量、不等号或分数。')
 
     if 'replicate_type' in m and m['replicate_type'] != 'unspecified':
-        if not re.search(REPLICATE_LABELS[m['replicate_type']], full_text, re.I):
+        if table_mode:
+            cols = [i for i, h in enumerate(headers) if h.casefold() in REPLICATE_COLUMNS]
+            actual = replicate_label(row_cells[cols[0]], column=True) if len(cols) == 1 and col not in cols else None
+        else:
+            actual = replicate_label(q)
+        if actual != m['replicate_type']:
             raise ValueError(f'replicate_type={m["replicate_type"]} 须在原文中有明确重复类型标注，未写明请填 unspecified。')
+
+    if not table_mode and (assay := assay_fields(q)):
+        for key in ('analyte', 'matrix', 'method', 'concentration', 'metric'):
+            if key in m and m[key] != assay.get(key):
+                raise ValueError(f'{key} 与原文实验条件或指标的位置不符。')
 
     if 'limit_definition' in m:
         definition = m['limit_definition']
@@ -462,8 +502,10 @@ def validate(row, source):
             if k == 'concentration' and (len(named) != 1 or row_cells[named[0]] != m[k]
                     or ('(' in headers[named[0]] and not header_has_unit(headers[named[0]], CONCENTRATION.fullmatch(m[k])[2]))):
                 raise ValueError('concentration 须对应完整的浓度列及单位。')
-            fields = named or [i for i in range(len(headers)) if i != col]
-            if len(named) > 1 or not any(i != col and re.search(literal(m[k]), row_cells[i]) for i in fields):
+            fields = named
+            if k == 'condition' and not named:
+                fields = [i for i, h in enumerate(headers) if h.casefold() not in (*SAMPLE_COLUMNS, *REPLICATE_COLUMNS, *CRITERION_COLUMNS)]
+            if len(named) > 1 or not any(i != col and row_cells[i] == ' '.join(m[k].split()) for i in fields):
                 raise ValueError(f'{k} 必须在本行对应的条件列中出现。')
         explicit = labels(target_cell) | labels(header_cell)
     else:
@@ -499,10 +541,12 @@ def validate(row, source):
         if not re.fullmatch('[1-9][0-9]*', m['n']):
             raise ValueError('样本量 n 须为正整数。')
         q, count = re.subn(r'(?i)\bn\s*=\s*' + m['n'] + r'(?!\d|[.,]\d)', '', q)
-        if count != 1:
-            if not (table_mode and sum(h.casefold() in ('n', 'sample size', '样本量') and v == m['n']
-                                       for h, v in zip(headers, row_cells)) == 1):
-                raise ValueError('n 与原文不符。')
+        sample_cols = [i for i, h in enumerate(headers) if h.casefold() in SAMPLE_COLUMNS] if table_mode else []
+        if sample_cols:
+            if count or len(sample_cols) != 1 or col in sample_cols or row_cells[sample_cols[0]] != m['n']:
+                raise ValueError('n 须对应唯一的样本量列，不得混用其他标注。')
+        elif count != 1:
+            raise ValueError('n 与原文不符。')
 
     if {'low', 'high', 'level'} & m.keys():
         if not {'low', 'high', 'level'} <= m.keys() or calc:

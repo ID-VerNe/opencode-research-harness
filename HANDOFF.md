@@ -8,7 +8,15 @@
 
 以下路径均相对工作区根目录。`Ichnia/`、`opencode/` 源码及 OpenCode 全局配置均未修改。
 
-### 最新增量（2026-12-30，接手基线 `4c237dc`，本轮未提交、未推送）
+### 最新增量（2026-12-30，接手基线 `451a92c`，本轮未提交、未推送）
+
+接手时 `master`、`origin/master` 和 GitHub `master` 一致，工作区干净。`.agents/AGENTS.md` 和 `.agents/skills/session-handoff/SKILL.md` 已由本地 `.git/info/exclude` 忽略，保持原样。以本节、第 3 节开头、第 4 节和 [最新验证记录](ResearchLab/VALIDATION.md) 为准，旧记录中的待办与 Git 状态只适用于当时。
+
+- `ResearchLab/measurements.py`：`assay_fields`、`replicate_label`、`table_conditions`、`field_hints`、`validate` 与 schema。两种已识别的英语检测限短句按位置核对角色，表格分项核对唯一对应列和完整单元格，数量与重复类型独立取证。出现否定、混合重复类型或无明确重复短语时不能按形容词填类型。
+- `ResearchLab/test_bridge.py`：先复现错绑，再增加 `test_assay_roles_and_explicit_replicates`、`test_table_roles_and_replicates_need_unique_matching_columns`。已开脱敏 [#25](https://github.com/ID-VerNe/opencode-research-harness/issues/25)、[#26](https://github.com/ID-VerNe/opencode-research-harness/issues/26)。
+- `ResearchLab/README.md`、`AGENTS.md` 更新填写及验收边界；`ResearchLab/VALIDATION.md`、根目录 `HANDOFF.md` 记录启动副本、恢复成本、深度复查诊断和后续任务。
+
+### 历史增量（接手基线 `4c237dc`，已包含在 `451a92c`）
 
 接手时本地 `master`、`origin/master` 与 GitHub `master` 均为 `4c237dc`。以下路径相对 `ResearchLab/`。以本节、第 3 节开头和第 4 节为准，旧记录中的待办和 Git 状态仅适用于当时。
 
@@ -53,7 +61,15 @@
 
 ## 3. 已验证状态
 
-**当前交接点：全部后台任务已结束。** 以 [最新验收](ResearchLab/VALIDATION.md) 顶部三组 SHA-256 指纹为准。下列 Python 命令均在 `ResearchLab/` 用同一离线 uv 前缀运行。本轮没有重跑双论文或联网检索文献。
+**当前交接点：三个本地模型场景已按顺序结束。** 只用了指定本地 Qwen 和虚构材料。启动 SHA-256 前 12 位依次对应 `ichnia.js`、`bridge.py`、`measurements.py`、`validate_local.py`、`research.md`：`bd7074ef353d` / `3a7fb6fec12f` / `8544396eb212` / `b25a7bb1eee4` / `1bccee489a4f`。第三场与离线回归的 `measurements.py` 为 `e64cde80f2a3`，其余相同。完整分轮统计见 [最新验收](ResearchLab/VALIDATION.md)。
+
+- `validate_local.py --resume` 通过：三次独立启动，主请求与助手各 15/15，第三轮按四次单独调用依次取修订、历史、反证、长约束，三标记齐全，版本和来源均保持 2。混合历史版本的只读终答审计 `unavailable`。
+- `validate_local.py --platform-clip` 通过：主请求与助手各 14/14，真实首段裁剪标记 1 次，重取索引，按 6,000 字符读 v1 / v2 各三段，摘要和长度均通过，提交 1 次，v2 `matched`。恢复轮输入总计 392,646、单步峰值 51,710，无压缩。
+- `validate_local.py --deep` 流程通过：主请求与助手各 7/7，辅助生成 1/1。C0 首次自检 `supported`，仅消耗 1/8 次，日志一致，`verification_passed=false`。`compare_stats` 仅提示 `missing_sd_explanation`；未检出 SD/SE 颠倒或因果过度外推，没有重答或选择，不能声称统计解释有改善。三场均无压缩请求或完成压缩。
+
+**本轮收尾**：全部后台任务已结束。`ResearchLab/` 内插件语法通过，`test_bridge.py -v` 81/81（14.455 秒），`node --test test_plugin.mjs` 9/9（213.060 秒）。根目录 `git -c core.safecrlf=false diff --check` 通过。Node 为模拟平台、真实桥接及测试子进程。没有未解决的测试报错；尚未验证的新场景见第 4 节。
+
+### 上轮历史：`451a92c` 已包含的三论文与注入裁剪验证
 
 - `validate_local.py --three-papers`：`4c237dc` 副本修订复测通过，主请求及助手各 10/10，两个终答均 `matched`。`condition_preserved`、`new_study_linked`、`outcome_linked`、`companion_paired`、`companion_role` 全通过。v2 原文 4/4、报告数值 3/3、旧证据 2/2。分析物 2/3、方法 1/3、基质或场景及实验浓度均 0/3。两版 R1 均未决，反证 0；没有实测本轮新增字段的真实提取率。
 - `validate_local.py --large-recovery`：虚构材料、真实本地 Qwen，主请求及助手各 12/12。首轮按要求只读，第二轮注入首段不可读，重取索引后按 6,000 字符取 v1 两段、提交一次、确认 v2 两段。两版长度和 SHA-256 通过，终答 v2 `matched`。平台裁剪标记为 0。本次在 #24 和智能体提示更新前启动。
@@ -201,11 +217,11 @@ node --test test_plugin.mjs
 
 ## 4. 未完成事项与下一步第一条指令
 
-1. 读完交接、验证与使用记录，先在根目录执行 `git status --short --untracked-files=all -- ResearchLab AGENTS.md HANDOFF.md .agents`，核对 HEAD 与本轮收尾指纹。接着在 `ResearchLab/` 运行 `uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 validate_local.py --resume`。核对三次启动、第三轮四步串行、长约束偏移、反证和历史、版本与来源数不变。不要重跑已通过的双论文、三论文修订复测或注入裁剪。
-2. P2 待 `--resume` 结束后用同一前缀运行 `validate_local.py --platform-clip`（虚构材料，无注入）。核对平台标记、重取索引、前后版本摘要与单次提交。低阈值压缩、默认 256k 窗口自然压缩、进程重启、隔日恢复和平台裁剪分开记录。P3 随后跑虚构 `--deep`，核对候选淘汰、统计解释错误、`compare_stats`、选后复核、累计预算与恢复。仅完整 OpenCode 进程中断后同一命令 ID 重入算对应验收，不得终止用户进程。
-3. P1 后续用虚构材料检查新增提示与不同句式的字段覆盖、非空反证组和分页对研究回答的帮助。P4 按启动指纹记录输入、上下文峰值、失败提交、无效阅读及恢复成本。交付前执行第 3 节三条回归及根目录 `git -c core.safecrlf=false diff --check`，同步验证与交接。新问题先查现有 Issue，避免重复；未授权全局安装、批量付费或大规模模型测试。
+1. 先读最新验收和 README，在根目录执行 `git status --short --untracked-files=all -- ResearchLab AGENTS.md HANDOFF.md .agents`，核对 HEAD、未提交修改与指纹。P1 从 `validate_local.py` 的 `prepare`、`run`、`check_synthesis`、`report` 着手，增加隔离虚构验收：不同句式与表格、分批加入明确反证及配套副本，分别核对分项绑定、独立反证分组、修订理由与终答引文。用固定版比较页验证第 40 条以后证据能进入回答。先离线测试再串行实跑，不能把提示条数算作已绑定数。不要重复已通过的双论文、三论文修订、注入裁剪、强化重启、平台裁剪和无改动的 `--deep`。
+2. P3 对 `stats_gaps`、`compare_stats` 增加虚构正反例（明确 SD、倒装、否定 SE、只提术语、真正颠倒），保留不确定性。在独立场景验证出现多个候选时的筛除和选优。仅完整隔离 OpenCode 进程异常中断后同一命令 ID 重入算服务恢复，核对旧调用预留和 8 次累计上限，不得终止用户进程。P2 默认 256k 自然压缩、隔日续研和历史约束恢复另验，不能用累计输入或低阈值压缩代替。
+3. P4 按启动指纹记录输入、缓存、上下文峰值、失败提交、无效阅读及恢复成本。交付前执行第 3 节三条回归及根目录 `git -c core.safecrlf=false diff --check`，同步验证与交接。新问题先查现有 Issue，确属新增则用 `gh issue create` 脱敏建单。未授权全局安装、批量付费或大规模模型测试，60 篇真实论文分析仍待验。
 
-**下一轮交接提示词：** 阅读 HANDOFF.md 继续执行。按第 4 节从强化 `--resume` 接续。仅用 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 串行验收；私有材料只向指定本地 research 智能体离线开放，开发会话仅看脱敏统计。保留未提交修改、未跟踪文件、数据库、上游和全局设置。未经用户明确授权不要提交或推送。
+**下一轮交接提示词：** 阅读 HANDOFF.md 继续执行。按第 4 节从 P1 新字段及分页的虚构验收接续。仅用 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 串行验收；私有材料只向指定本地 research 智能体离线开放，开发会话仅看脱敏统计。保留未提交修改、未跟踪文件、数据库、上游和全局设置。未经用户明确授权不要提交或推送。
 
 ## 5. 关键约束与已排雷事项
 

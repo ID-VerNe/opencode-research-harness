@@ -1768,6 +1768,54 @@ class ResearchTests(unittest.TestCase):
                 bridge.measurements.validate(dict(kind='observed', quote=hints[0]['quote'], measurement=m | dict(table_header=header)),
                                              src | dict(content=text.replace('Criterion', name)))
 
+    def test_assay_roles_and_explicit_replicates(self):
+        line = 'The dSERS assay for RNA-X in serum at 5 nM achieved an LOD of 2.0 fM (S/N = 3) (n=4, technical replicates).'
+        src = dict(kind='paper', locator='a.md chars 1-500', content=line)
+        hint, = bridge.measurements.field_hints(src)
+        m = hint['measurement']
+        alternate = 'For RNA-X in serum at 5 nM, dSERS yielded an LOD of 2.0 fM (S/N = 3) (n = 4, technical replicates).'
+        for text in (line, alternate):
+            with self.subTest(text=text):
+                other, = bridge.measurements.field_hints(src | dict(content=text))
+                self.assertEqual(other['measurement'], m)
+                for change in (dict(analyte='serum', matrix='RNA-X'), dict(method='serum'), dict(matrix='RNA-X'),
+                               dict(analyte='RNA'), dict(replicate_type='biological'), dict(n='3')):
+                    with self.subTest(change=change), self.assertRaises(ValueError):
+                        bridge.measurements.validate(dict(kind='observed', quote=text, measurement=m | change), src | dict(content=text))
+        for wording in ('technical limitations', 'not technical replicates', 'technical and biological replicates',
+                        'technical replicates, not independent samples', 'non-technical replicates', 'no technical replicates'):
+            text = line.replace('technical replicates', wording)
+            with self.subTest(wording=wording), self.assertRaisesRegex(ValueError, 'replicate_type'):
+                bridge.measurements.validate(dict(kind='observed', quote=text, measurement=m), src | dict(content=text))
+        stats = 'Group B signal mean 3.20 ± 0.10 nM (SD) n=4, biological replicates.'
+        h, = bridge.measurements.field_hints(src | dict(content=stats))
+        self.assertEqual((h['measurement']['replicate_type'], h['measurement']['n'], h['measurement']['statistic'],
+                          h['measurement']['error_type']), ('biological', '4', 'mean', 'SD'))
+
+    def test_table_roles_and_replicates_need_unique_matching_columns(self):
+        header = '| Analyte | Matrix | LOD (fM) | n | Replicate type |'
+        row = '| RNA-X | serum | 2.0 | 4 | technical |'
+        def source(head, data):
+            return dict(kind='paper', locator='a.md chars 1-500', content=head+'\n| --- | --- | --- | --- | --- |\n'+data)
+        src = source(header, row)
+        hint, = bridge.measurements.field_hints(src)
+        base = hint['measurement']
+        for change in (dict(method='serum'), dict(analyte='RNA'), dict(replicate_type='independent'), dict(matrix='RNA-X')):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bridge.measurements.validate(dict(kind='observed', quote=row, measurement=base | change), src)
+        self.assertEqual((base['replicate_type'], base['n']), ('technical', '4'))
+        for name, value in [('n', '6'), ('Sample size', '4'), ('Notes', 'technical'), ('Replicate type', 'not technical'),
+                            ('Replicate type', 'technical and biological')]:
+            head, data = header.replace('Replicate type', name), row.replace('technical', value)
+            fields = base | dict(table_header=head)
+            if name in ('n', 'Sample size'):
+                fields.pop('replicate_type')
+            with self.subTest(name=name, value=value), self.assertRaises(ValueError):
+                bridge.measurements.validate(dict(kind='observed', quote=data, measurement=fields), source(head, data))
+        head = header.replace('Analyte', '分析物').replace('Matrix', '基质').replace('Replicate type', '重复类型')
+        zh, = bridge.measurements.field_hints(source(head, row.replace('technical', '独立重复')))
+        self.assertEqual(zh['measurement']['replicate_type'], 'independent')
+
     def test_superscript_requires_unique_raised_pdf_glyphs_and_original_quote(self):
         writer = PdfWriter()
         for size, x, y in [(8, 104, 104), (8, 104, 100), (12, 104, 104), (8, 150, 104), (8, 104, 96)]:

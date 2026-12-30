@@ -20,8 +20,8 @@
 | `ResearchLab/.opencode/plugins/ichnia.js` | 限定研究工具，提取回读记录与上一轮实际回答，通过标准输入调用 Python。 |
 | `ResearchLab/bridge.py` | 读 PDF、MD、TXT，保存来源和状态版本，调用 Ichnia 原版校验，复核引文与历史快照，桥接 `research_know`。 |
 | `ResearchLab/know_layer.py`、`prep_papers.py` | 接入 `paper-tools/know` 的零 LLM 增量段落索引、FTS5/CJK 检索、`cite://` 锚点回读、草稿引文核对与可选离线预处理编排。 |
-| `ResearchLab/measurements.py`、`pdf_typography.py` | 校验可选 measurement，区分报告与计算，用同页字形或原样公式生成字段提示；比较配套文本写法和跨文档相同测量记录。 |
-| `ResearchLab/validate_local.py` | 显式运行的本地 Qwen 验收脚本。先看 VALIDATION，模型场景串行。`--four-synth`、`--compact`、`--resume`、`--deep-loss` 只用虚构材料。`--two-papers`、`--three-papers` 分开核对快照绑定和终答引文，私有材料不得进入联网实验。 |
+| `ResearchLab/measurements.py`、`pdf_typography.py` | 校验可选 measurement，区分报告与计算，用同页字形或原样公式生成字段提示；按已识别的短句位置或唯一表头绑定实验条件，分别核对数量和重复类型；比较配套文本写法和跨文档相同测量记录。 |
+| `ResearchLab/validate_local.py` | 显式运行的本地 Qwen 验收脚本。先看 VALIDATION，模型场景串行，按启动指纹记录。`--four-synth`、`--compact`、`--resume`、`--large-recovery`（注入裁剪）、`--platform-clip`（须见平台标记）、`--deep`、`--deep-loss` 只用虚构材料。`--two-papers`、`--three-papers` 分开核对快照绑定和终答引文，私有材料不得进入联网实验。 |
 | `ResearchLab/benchmark_local.py`、`test_review_process.mjs` | 临时库性能基准（含 `--startup`、`--duplicates`）和 Node 复查进程中断测试子程序。仅虚构数据，无需模型。 |
 | `Ichnia/harness/recipe/web_search/agent/` | 直接复用 `research_state.py` 和 `state_delta.py`。保留 `Ichnia/` 与 `ResearchLab/` 同级目录结构。 |
 | `opencode/` | 上游源码参考。当前插件使用已安装的 OpenCode V2，无需编译此仓库。 |
