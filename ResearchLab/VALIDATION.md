@@ -22,6 +22,9 @@
   - Issue #5（双栏 PDF 摘要绑定与诊断）：`measurements.py` 非 `layout` 正文折行放宽至连续 2–4 行，支持 `metric`/`condition` 多次出现，余数校验前剥离 `Fig.`/`Table`/`[12]`/`(2025)` 等非测量引用数字；`validate_local.py` 扩充拒绝原因分类标签。
   - Issue #2（跨学科通用化）：`measurements.py` 新增通用 `subject`/`context`/`setting` 分层字段、`non_comparable_strata`、扩展 `statistic` 枚举（`IQR`/`p_value`/`HR`/`OR`/`RR`/`AUC`/`R2`/`r`）与物理/工程/生医/计算 `UNIT_TOKENS`；`research.md` 改为跨学科通用表述。
   - 回归结果：插件语法通过，Python **28/28** 通过，Node **5/5** 通过，`benchmark_local.py` 中位数 `commit` 23.72 ms、`resume` 3.70 ms、`latest` 4.63 ms、`evidence` 4.16 ms、`query` 4.21 ms、`unlinked` 3.25 ms。
+- **Issue #1 / #3 / #5 / #2 修复后真实本地 Qwen 复测（2026-12-30，本机 PowerShell）**：
+  1. **`--dsers-synth`（390.7 秒，对比修复前 684.7 秒降 43%）**：19/19 主请求与 19/19 助手记录匹配指定路由（请求数由 29 降至 19），`tool_errors=0`，`context_ms=10.37 ms`；v2 **4/4 数值引文全部绑定（`bound=4`、`unbound=0`）**。
+  2. **`--two-papers`（356.6 秒 + 189.6 秒，第 2 轮对比修复前 320.6 秒降 41%）**：23/23 主请求与 23/23 助手记录匹配指定路由；**首次在真实私有双栏 PDF 上完成结构化统计绑定（`bound=1/2`）**，第 2 轮重启续研 `status=matched`（3 处直接引文、0 `issues`、0 `flags`、`unbound_no_reason=0`、原证据 2/2 保留）。两轮中均暴露一条 `['科学计数法']` 拒绝，随后已补齐 `pypdf` 纯文本 `10-13`/`10−15`、LaTeX `$a \times 10^{-b}$` 与 HTML `10<sup>-b</sup>` 解析并扩充英文 Pydantic/Ichnia 拒绝标签（离线 Python **29/29** 通过）。
 
 ## 上一轮续研开发与验收
 

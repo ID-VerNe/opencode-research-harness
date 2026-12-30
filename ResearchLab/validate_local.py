@@ -132,7 +132,9 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False)
             tags = ['measurement', 'table_header', 'dimensionless', 'comparator', 'range', 'replicate_type',
                     'unbound_reason', 'study_role', 'locator', 'quote', '引文', '统计', '单行', '数值',
                     '单位', '误差', '样本量', '科学计数法', '版本', 'Stale', 'No-op', '回读', '单独调用',
-                    'condition', 'metric', 'draft_answer', '反证', 'ready', '撤回', '跨栏', '未知字段', '缺字段', 'unknown']
+                    'condition', 'metric', 'draft_answer', '反证', 'ready', '撤回', '跨栏', '未知字段', '缺字段',
+                    'validation error', 'Field required', 'Extra inputs', 'unknown evidence', 'unknown observation',
+                    'Quote is not present', 'Duplicate', 'unknown']
             print('rejection categories', [word for word in tags if word in error] or ['other'])
         if review := data.get('last_answer_review'):
             reviews.append(review)

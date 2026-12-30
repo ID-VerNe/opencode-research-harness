@@ -815,6 +815,27 @@ class ResearchTests(unittest.TestCase):
                          {'external hospital cohort', 'public screening dataset'})
         self.assertIn('不同实验条件/数据集/队列', str(audit['review_flags']))
 
+    def test_pypdf_and_latex_scientific_notation_variants(self):
+        cases = [
+            ('E1', 'Sensor A achieved LOD of 1.2 × 10-13 M in PBS', '1.2 × 10-13', 'M'),
+            ('E2', 'Sensor B achieved LOD of 10−15 M in water', '10−15', 'M'),
+            ('E3', r'Sensor C achieved LOD of $2.5 \times 10^{-14}$ M in serum', r'$2.5 \times 10^{-14}$', 'M'),
+            ('E4', 'Sensor D achieved LOD of 3.0 × 10<sup>-12</sup> M in urine', '3.0 × 10<sup>-12</sup>', 'M'),
+        ]
+        ev_list = []
+        for idx, (eid, text, val, unit) in enumerate(cases, 1):
+            fname = f'sci{idx}.md'
+            (bridge.PAPERS / fname).write_text(text, encoding='utf8')
+            src = self.call('paper', dict(file=fname))
+            ev_list.append(dict(
+                id=eid, observation_id=src['observation_id'], kind='observed', url='', locator=src['locator'],
+                claim=f'科学计数法变体 {eid}', quote=text,
+                measurement=dict(origin='reported', condition=f'Sensor {chr(64+idx)}', metric='LOD',
+                                 value=val, unit=unit)))
+        req = dict(id='R1', condition='科学计数法解析', status='supported', evidence=['E1', 'E2', 'E3', 'E4'])
+        self.call('commit', dict(base_version=0, patch=dict(requirements=dict(add=[req]), evidence=dict(add=ev_list))))
+        self.assertEqual(self.call('recall', {})['comparison']['bound'], 4)
+
 
 if __name__ == '__main__':
     unittest.main()

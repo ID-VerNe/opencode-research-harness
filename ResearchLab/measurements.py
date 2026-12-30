@@ -61,23 +61,25 @@ def labels(text):
 
 def number(s):
     s_norm = ' '.join(s.strip().split())
-    if re.fullmatch(NUM, s_norm):
-        return Decimal(s_norm.replace('−', '-'))
-    # Match a × 10^b or bare 10^b with ASCII or Unicode superscripts
-    m = re.fullmatch(
-        r'([+−-]?(?:\d+(?:\.\d+)?|\.\d+))\s*(?:×|x|\*|\\times)\s*10(?:\s*\^\s*\{?([+−-]?\d{1,3})\}?|([⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]{1,4}))',
-        s_norm,
-    )
+    # Allow optional LaTeX inline $...$ wrapper when copied verbatim from companion Markdown.
+    s_core = s_norm[1:-1].strip() if len(s_norm) >= 2 and s_norm[0] == '$' and s_norm[-1] == '$' else s_norm
+    if re.fullmatch(NUM, s_core):
+        return Decimal(s_core.replace('−', '-'))
+    # Match a × 10^b or bare 10^b across ASCII, Unicode superscripts, pypdf plain-text (10-13 / 10−13),
+    # LaTeX (\times 10^{-13}), and HTML (10<sup>-13</sup>).
+    exp_pat = r'(?:\s*\^\s*\{?([+−-]?\d{1,3})\}?|([⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]{1,4})|<sup>\s*([+−-]?\d{1,3})\s*</sup>|\s*([+−-]\d{1,3}))'
+    mul_pat = r'(?:×|✕|x|\*|·|⋅|\\times)'
+    m = re.fullmatch(rf'([+−-]?(?:\d+(?:\.\d+)?|\.\d+))\s*{mul_pat}\s*10{exp_pat}', s_core)
     if m:
         mantissa = Decimal(m[1].replace('−', '-'))
-        exp_str = (m[2] or m[3].translate(SUPERSCRIPTS)).replace('−', '-')
-        return mantissa * (Decimal(10) ** int(exp_str))
-    m = re.fullmatch(r'([+−-]?)10(?:\s*\^\s*\{?([+−-]?\d{1,3})\}?|([⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]{1,4}))', s_norm)
+        raw_exp = m[2] or (m[3].translate(SUPERSCRIPTS) if m[3] else None) or m[4] or m[5]
+        return mantissa * (Decimal(10) ** int(raw_exp.replace('−', '-')))
+    m = re.fullmatch(rf'([+−-]?)10{exp_pat}', s_core)
     if m:
         sign = -1 if m[1] in ('-', '−') else 1
-        exp_str = (m[2] or m[3].translate(SUPERSCRIPTS)).replace('−', '-')
-        return Decimal(sign) * (Decimal(10) ** int(exp_str))
-    raise ValueError('请照录十进制数字或科学计数法（如 3.20、1.2e-13、1.2 × 10⁻¹³、10^-15）。')
+        raw_exp = m[2] or (m[3].translate(SUPERSCRIPTS) if m[3] else None) or m[4] or m[5]
+        return Decimal(sign) * (Decimal(10) ** int(raw_exp.replace('−', '-')))
+    raise ValueError('请照录十进制数字或科学计数法（如 3.20、1.2e-13、1.2 × 10⁻¹³、1.2 × 10-13、10^-15）。')
 
 
 def literal(s):
@@ -191,9 +193,11 @@ def validate(row, source):
         full_text = q
 
     # Reject explicit comparisons before consuming model-provided condition/metric.
-    # Allow comparator symbols (<, <=, >, >=, ≤, ≥) only when comparator field is explicitly declared.
+    # Allow comparator symbols (<, <=, >, >=, ≤, ≥) only when comparator field is explicitly declared,
+    # and ignore HTML <sup>/<sub> tags used in companion Markdown scientific notation.
     comp_chars = r'[;；。]|\.\s+[A-Za-z]|\b(?:versus|vs)\b' if 'comparator' in m else r'[;；。<>≤≥]|\.\s+[A-Za-z]|\b(?:versus|vs)\b'
-    if re.search(comp_chars, q.rstrip('。'), re.I):
+    q_for_comp = re.sub(r'</?(?:sup|sub)>', '', q.rstrip('。'), flags=re.I)
+    if re.search(comp_chars, q_for_comp, re.I):
         raise ValueError('请仅引用一个实验条件的数据；不等号需显式填入 comparator 字段。')
 
     for k in ('condition', 'metric'):
