@@ -3,6 +3,8 @@
 import tempfile
 import os
 import json
+import sqlite3
+from contextlib import closing
 import subprocess
 import unittest
 from pathlib import Path
@@ -14,6 +16,7 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 import bridge
 import know_layer
 import validate_local
+import validation_fixtures as fixtures
 
 
 class ResearchTests(unittest.TestCase):
@@ -509,6 +512,41 @@ class ResearchTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.call('recall', args)
 
+    def test_synthetic_stats_explanations_require_an_affirmative_link(self):
+        quote = f'“{validate_local.STATS_LINE}”[E1]\n'
+        def gaps(line):
+            return validate_local.stats_gaps(quote + line + '。不能推断因果。')
+        for text in ('标准差为 0.12 mM', '0.12 mM 是 SD 而非 SE', '误差不是 SE，而是 SD',
+                     '± 后的 0.12 代表标准差', '误差项标注为标准差（SD）', 'SD = 0.12 mM',
+                     'The error is SD, not SE', '±0.12 mM (SD)', '误差是标准差，不能说误差是标准误'):
+            with self.subTest(text=text):
+                self.assertEqual(gaps(text), set())
+        for text in ('误差不是 SE', '标准差和标准误', '若误差为标准差', '不能认定误差是 SD', 'SD 或 SE',
+                     '误差为 SD 或 SE？', '误差为 SD 或 SE', '可能误差是 SE', '不能说误差是标准误',
+                     '0.120 是标准差', '标准差为 0.125', '10.12 为 SD', '是否误差为 SD？', '若误差为 SE，不能成立'):
+            with self.subTest(text=text):
+                self.assertEqual(gaps(text), {'missing_sd_explanation'})
+        for text in ('标准误为 0.12 mM', '误差不是 SD，而是 SE', '误差是标准误，不能证明因果', '0.12 mM 为 SEM'):
+            with self.subTest(text=text):
+                self.assertEqual(gaps(text), {'missing_sd_explanation', 'wrong_se'})
+        self.assertIn('wrong_se', gaps('误差是 SD。标准误为 0.12 mM'))
+
+    def test_review_reentry_rejects_changed_question_and_candidate_replacement(self):
+        self.seed()
+        request = dict(version=1, text='人数 [E1]', question='多少人？', request_id='resume-test', deep=True)
+        initial = self.call('review', request)
+        with self.assertRaises(ValueError):
+            self.call('review', request | dict(question='多少人？必须直接引文。'))
+        candidates = initial['candidates'] | {'C1': '修订 [E1]'}
+        save = dict(request_id=request['request_id'], version=1, reserve=True, expected_calls=0,
+                    state=dict(candidates=candidates, done=False))
+        self.call('review_checkpoint', save)
+        for altered in [initial['candidates'], candidates | {'C1': '替换 [E1]'}, candidates | {'C0': '改变 [E1]'}]:
+            with self.assertRaises(ValueError):
+                self.call('review_checkpoint', save | dict(expected_calls=1, state=dict(candidates=altered)))
+        journal = self.call('review', request)['journal']
+        self.assertEqual((journal['calls'], journal['candidates']), (1, candidates))
+
     def test_review_budget_and_choice(self):
         self.seed()
         self.call('commit', dict(base_version=1, patch=dict(set=dict(draft_answer='原文：“组内共 30 人。”[E1]'))))
@@ -637,14 +675,17 @@ class ResearchTests(unittest.TestCase):
         m = dict(condition='Group A', metric='signal', statistic='mean', value='3.20', unit='mM',
                  error='0.12', error_type='SD', n='24', origin='reported')
         self.call('commit', self.sample(line, m))
-        for claim in ('误差为标准误', '误差是SE', '± 0.12 表示 SEM', 'The error is standard error'):
+        for claim in ('误差为标准误', '误差是SE', '± 0.12 表示 SEM', 'The error is standard error',
+                      '误差是标准误，无法推断因果', '标准误为 0.12 mM，并非标准差', '误差不是 SD，而是 SE'):
             answer = f'“{line}”[E1]\n{claim} [E1]'
             report = self.call('audit', dict(version=1, text=answer))
             self.assertEqual(report['status'], 'matched')
             self.assertEqual(report['interpretation']['error_type_conflicts'], ['E1'])
             self.assertEqual(report['interpretation']['condition_not_named'], [])
         for claim in ('误差不是标准误', '误差为标准差，不能说误差是标准误', '误差是否为标准误？',
-                      '若误差是标准误', '误差是标准误？', '误差是 SD', '误差为标准差', '误差为 SEM [E2]'):
+                       '若误差是标准误', '误差是标准误？', '误差是 SD', '误差为标准差', '误差为 SEM [E2]',
+                       '误差为 SE 或 SD', '标准误为 0.125', '误差不是 SE，而是 SD', '不能说误差是标准误',
+                       '误差是 SE 的说法不正确', '误差为标准误，这一说法是错误的', '误差是 SE 吗？'):
             self.assertEqual(self.call('audit', dict(version=1, text=claim+' [E1]'))['interpretation']['error_type_conflicts'], [])
         x = self.call('audit', dict(version=1, text='适用于所有对象 [E1]'))['interpretation']
         self.assertEqual(x['strong_claim_lines'], [1])
@@ -1065,6 +1106,105 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(len(v2['state']['evidence']), 4)
         self.assertEqual(v2['comparison']['primary_study_documents'], 3)
         self.assertEqual(v2['state']['candidates'][0]['status'], 'rejected')
+
+    def test_batch_launcher_rejects_multiline_fixture_before_execution(self):
+        with patch.dict('os.environ', OPENCODE_BIN='opencode.CMD'), patch('subprocess.run') as launch:
+            for sep in ('\n', '\r', '\r\n'):
+                with self.assertRaisesRegex(fixtures.AcceptanceError, 'single-line'):
+                    validate_local.run(bridge.ROOT, 'first' + sep + 'second')
+            launch.assert_not_called()
+        self.assertIn('《' + fixtures.HYPOTHESIS + '》', fixtures.assay_prompt(0))
+        for question in (fixtures.assay_prompt(0), fixtures.assay_prompt(1), fixtures.PAGE_QUESTION):
+            self.assertEqual(question.splitlines(), [question])
+
+    def test_comparison_answer_uses_late_row_before_full_snapshot(self):
+        self.call('recall', {})
+        with closing(sqlite3.connect(bridge.ROOT / '.research/ses_test.sqlite3')) as db:
+            db.row_factory = sqlite3.Row
+            state = fixtures.seed_pages(bridge.ROOT, db, 'comparison')
+            with self.assertRaises(fixtures.AcceptanceError):
+                fixtures.seed_pages(bridge.ROOT, db, 'again')
+        trace = []
+
+        def recall(**args):
+            result = self.call('recall', args)
+            trace.append(dict(tool='research_recall', state=dict(status='completed', input=args, output=json.dumps(result))))
+            return result
+
+        recall()
+        offset = 0
+        while offset is not None:
+            offset = recall(version=1, comparison_offset=offset)['next_comparison_offset']
+        hit = recall(version=1, evidence_id='E47')['evidence']
+        for i in range(1, recall()['parts']+1):
+            recall(version=1, part=i, part_size=10000)
+        answer = f'“{hit["quote"]}”[E47]'
+        result = self.call('audit', dict(version=1, text=answer))
+        audit = dict(status=result['status'], version=result['checked_version'], direct_ids=result['quoted_ids'],
+                     quotes=result['matched_quotes'], cited_ids=result['citation_ids'], platform_truncated=0)
+        with patch('builtins.print'):
+            fixtures.check_pages(state, trace, audit | dict(tool_batches=[1]*len(trace)), answer)
+        wrong = json.loads(trace[5]['state']['output'])
+        for change in [dict(snapshot_version=2), dict(next_comparison_offset=None), dict(comparison_rows=wrong['comparison_rows'][:-1])]:
+            bad = trace[5] | dict(state=trace[5]['state'] | dict(output=json.dumps(wrong | change)))
+            with self.assertRaises(fixtures.AcceptanceError):
+                fixtures.check_pages(state, trace[:5]+[bad]+trace[6:], audit | dict(tool_batches=[1]*len(trace)), answer)
+        for calls, text in [(trace[:5]+trace[6:], answer), (trace[:-1], answer), (trace[:7]+trace[8:], answer),
+                            (trace, '- ' + answer), (trace, answer + '。'),
+                            (trace, answer.replace('E47', 'E54')), (trace, '“17.4 fM”[E47]')]:
+            with self.assertRaises(fixtures.AcceptanceError), patch('builtins.print'):
+                fixtures.check_pages(state, calls, audit | dict(tool_batches=[1]*len(calls)), text)
+
+    def test_assay_acceptance_from_pdf_table_and_stats_through_final_quotes(self):
+        ids = {}
+        previous = None
+        for index, names in enumerate(fixtures.BATCHES):
+            if not index:
+                self.assertFalse((bridge.PAPERS / 'C.pdf').exists())
+            fixtures.write_assays(bridge.ROOT, index)
+            rows = []
+            for name in names:
+                src = self.call('paper', dict(file=name))
+                hint = dict(quote=fixtures.LINES[name], measurement=fixtures.assay_key(name))
+                self.assertEqual(src.get('field_hints'), [hint], name)
+                ids[name] = f'E{len(ids)+1}'
+                rows.append(dict(id=ids[name], kind='observed', observation_id=src['observation_id'], url='',
+                                 claim='虚构测量', locator=src['locator'], **hint,
+                                 study_role=fixtures.ROLES.get(name, 'primary_study')))
+            status = 'contradicted' if index else 'unresolved'
+            req = dict(id='R1', condition=fixtures.HYPOTHESIS, status=status, evidence=['E4'] if index else ['E1'])
+            delta = dict(evidence=dict(add=rows), requirements={'update' if index else 'add': [req]})
+            note = '[E4] 5000 pM = 5 nM，18.0 fM > 10 fM，反例推翻全称假设'
+            if index:
+                delta.update(investigated=dict(add=[dict(path='验证', outcome=note, revisit_if='复测')]))
+            else:
+                delta.update(next_checks=dict(add=['[E1] 复测']))
+            self.call('commit', dict(base_version=index, patch=delta))
+            latest = self.call('recall', {})
+            answer = '\n'.join(latest['citation_examples'][-3:]) + f'\nR1: {status}\n异基质: [E2]'
+            if index:
+                answer += '\n配套: [E5]\n综述: [E6]\n独立反例: [E4]\n' + note
+            result = self.call('audit', dict(version=index+1, text=answer))
+            audit = dict(status=result['status'], version=result['checked_version'], direct_ids=result['quoted_ids'],
+                         issues=len(result['issues']), missing_opposing=len(result['missing_opposing']))
+            with patch('builtins.print'):
+                state = validate_local.report(bridge.ROOT, 'ses_test', scenario='assay', previous=previous, audit=audit, answer=answer)
+            if not index:
+                previous = state
+        with patch('builtins.print'):
+            def reject(s=state, a=audit, text=answer):
+                with self.assertRaises(fixtures.AcceptanceError):
+                    fixtures.check_assays([previous, s], latest['comparison'], previous, a, text)
+            for k in fixtures.assay_key('C.pdf'):
+                bad = rows[0] | dict(measurement={f: x for f, x in rows[0]['measurement'].items() if f != k})
+                reject(state | dict(evidence=previous['evidence'] + [bad] + rows[1:]))
+            reject(state | dict(requirements=[req | dict(evidence=['E4', 'E5'])]))
+            reject(state | dict(investigated=[dict(outcome='[E4] 结论改变')]))
+            reject(a=audit | dict(version=1))
+            for old, new in [('5000 pM =', '5000 pM ≠'), (' > ', ' < '), ('异基质: [E2]', '异基质: [E1]'),
+                             ('独立反例: [E4]', '独立反例: [E5]'), ('contradicted', 'unresolved'),
+                             (fixtures.LINES['review.md'], 'RNA-X')]:
+                reject(text=answer.replace(old, new))
 
     def test_four_study_acceptance_requires_revision_and_correct_roles(self):
         rows = []

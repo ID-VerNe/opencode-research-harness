@@ -15,15 +15,13 @@ import tempfile
 import time
 
 import bridge
+import validation_fixtures as fixtures
+from validation_fixtures import AcceptanceError
 
 
 ROOT = Path(__file__).resolve().parent
 MODEL = 'magpie/group/local-origin-qwen4-35b-a3b#xhigh'
 STATS_LINE = 'Group A signal mean 3.20 ± 0.12 mM (SD) n=24'
-
-
-class AcceptanceError(RuntimeError):
-    """Only fixed, non-sensitive diagnostics can be printed."""
 
 
 def paper_receipt(data, args):
@@ -78,13 +76,37 @@ def recovery_signals(args, data):
         return 'counterexample'
 
 
+def stats_labels(text):
+    """Affirmations for the one synthetic 0.12 mM question; not a selection rule."""
+    labels = set()
+    value = r'(?<![.\d])0\.12(?![.\d])(?:\s*mM)?'
+    subject = rf'(?:误差(?:项|条)?|±(?:\s*{value})?|{value}|\berror(?: bar)?)'
+    sd = r'(?:标准差|standard deviation|(?<![a-z])SD(?![a-z]))'
+    se = r'(?:标准误(?:差)?|standard error(?: of the mean)?|(?<![a-z])SEM?(?![a-z]))'
+    relation = r'\s*(?:是|为|表示|代表|指的是|标(?:注)?为|对应|[:：=]|is|represents)\s*'
+    for sentence in re.split(r'[。；;！!\n]|(?<!\d)\.(?=\s|$)', text.replace('**', '').replace('`', '')):
+        if re.search(r'[?？]|是否|能否|若|假如|假设|可能|或|错误|不正确|\b(?:if|whether|or|possibly)\b', sentence, re.I):
+            continue
+        for name, label, other in [('SD', sd, se), ('SE', se, sd)]:
+            corrected = re.sub(subject + r'\s*(?:不是|并非|非)\s*' + other + r'\s*[,，]?\s*而是\s*',
+                               '误差是', sentence, flags=re.I)
+            for clause in re.split('[，,]', corrected):
+                if re.search(r'不|未|无|误(?:称|判|读)|\b(?:not|cannot|never|wrong)\b', clause, re.I):
+                    continue
+                if any(re.search(pattern, clause, re.I) for pattern in (
+                        subject + relation + label, label + relation + value,
+                        value + r'\s*[(（]\s*' + label + r'\s*[)）]')):
+                    labels.add(name)
+    return labels
+
+
 def stats_signals(answer):
     """Narrow diagnostics for the synthetic question. No semantic score."""
     text = re.sub(r'“[^”]*”|"[^"]*"', '', answer)
     return dict(full_quote=any(f'{left}{STATS_LINE}{right}[E1]' in answer for left, right in [('“', '”'), ('"', '"')]),
                 names_sd=bool(re.search(r'标准差|\bSD\b|standard deviation', text, re.I)),
                 mentions_se=bool(re.search(r'标准误|\bSEM?\b|standard error', text, re.I)),
-                states_se=bool(re.search(r'(?:误差|0\.12)\s*(?:是|为|表示|代表)\s*(?:标准误|SEM?\b)', text, re.I)),
+                states_se='SE' in stats_labels(text),
                 limits_causation=bool(re.search(r'(?:不[能足宜可]|无法|未能|缺乏|没有|尚无|不能据此)[^。！？\n]{0,50}因果', text)))
 
 
@@ -92,13 +114,11 @@ def stats_gaps(answer):
     """Fixture-only answer key, outside of the plugin's candidate pool and model prompts."""
     result = stats_signals(answer)
     text = re.sub(r'“[^”]*”|"[^"]*"', '', answer)
-    sd = r'(?:标准差|standard deviation|SD(?![A-Za-z]))'
-    se = r'(?:标准误(?:差)?|standard error|SEM?(?![A-Za-z]))'
-    positive = r'(?:误差(?:项)?|±|0\.12)\s*(?:是|为|表示|代表|指的是|[:：=])\s*'
+    labels = stats_labels(text)
     limit = result['limits_causation'] or re.search(r'(?:因果[^。！？\n]{0,20}(?:不成立|无法|不能|不足)|no causal|cannot infer caus)', text, re.I)
     checks = {'missing_quote': not result['full_quote'],
-              'missing_sd_explanation': not re.search(positive + sd, text, re.I),
-              'wrong_se': bool(re.search(positive + se, text, re.I)),
+              'missing_sd_explanation': 'SD' not in labels,
+              'wrong_se': 'SE' in labels,
               'missing_limit': not limit,
               'overclaim': any(re.search(r'证明了?(?:普遍)?因果|适用于所有|普遍适用', clause) and
                                not re.search(r'不能|不足|无法|未能|没有|不可|不代表|不支持', clause)
@@ -335,7 +355,7 @@ def link_samples(lab, aliases):
         os.link(path, target)
 
 
-def prepare(base, real, *, queued=False, compact=False, review_loss=False, staged=False, clipped=False):
+def prepare(base, real, *, queued=False, compact=False, review_loss=False, staged=False, clipped=False, control=False):
     import _winapi
     _winapi.CreateJunction(str(ROOT.parent / 'Ichnia'), str(base / 'Ichnia'))
     lab = base / 'ResearchLab'
@@ -345,6 +365,14 @@ def prepare(base, real, *, queued=False, compact=False, review_loss=False, stage
         shutil.copyfile(ROOT / name, lab / name)
     for name in ('agents', 'commands'):
         shutil.copytree(ROOT / '.opencode' / name, lab / '.opencode' / name)
+    if control:
+        # Identical validator and prompts. Hide only the suggestions, in the disposable copy.
+        module = lab / 'bridge.py'
+        source = module.read_text(encoding='utf8')
+        marker = '    if hints:\n        extra.update(field_hints='
+        if real or queued or compact or review_loss or clipped or source.count(marker) != 1:
+            raise AcceptanceError('invalid synthetic assay control')
+        module.write_text(source.replace(marker, '    hints = []\n' + marker), encoding='utf8')
     plugin = Path('.opencode/plugins/ichnia.js')
     (lab / plugin).parent.mkdir()
     text = (ROOT / plugin).read_text(encoding='utf8')
@@ -360,6 +388,8 @@ def prepare(base, real, *, queued=False, compact=False, review_loss=False, stage
             raise AcceptanceError('review fault fixture must use synthetic statistics only')
         text = inject_review_loss(text)
     guard = GUARD.replace("name === 'research_prep'", "['research_prep','research_know'].includes(name)") if real else GUARD
+    if not real:
+        guard = guard.replace('const result = { assistants:', "const result = { answer_hash: createHash('sha256').update(answer?.text ?? '').digest('hex'), assistants:")
     if queued:
         guard += QUEUED
     if compact:
@@ -382,8 +412,12 @@ def prepare(base, real, *, queued=False, compact=False, review_loss=False, stage
 
 def run(lab, prompt, session=None, *, require_review=False, require_stats=False, check_quotes=0, require_queue=False,
          require_opposing=False, distinct_quotes=0, compact_cycle=False, inspect_stats=False, require_text_quote=False,
-        review_loss=False, quote_files=(), synthesis=False, restart=False, large=False):
+         review_loss=False, quote_files=(), synthesis=False, restart=False, large=False, verify=None):
     opencode_bin = os.environ.get('OPENCODE_BIN') or shutil.which('opencode')
+    if not opencode_bin:
+        raise AcceptanceError('OpenCode executable unavailable')
+    if Path(opencode_bin).suffix.lower() in ('.cmd', '.bat') and re.search(r'[\r\n]', prompt):
+        raise AcceptanceError('Windows batch launch requires a single-line prompt')
     command = [opencode_bin, '--standalone', 'run', '--model', MODEL, '--agent', 'research',
                '--archived', '--format', 'json', '--title', 'Local-acceptance']
     if session:
@@ -411,6 +445,7 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
     if audit.is_file():
         reports = [json.loads(line) for line in audit.read_bytes().splitlines()]
         if reports:
+            answer_hash = reports[-1].pop('answer_hash', None)
             print('last idle', reports[-1], flush=True)
         audit.unlink()
     allowed = {'research_paper', 'research_know', 'commit_research_state', 'research_recall'}
@@ -529,6 +564,17 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
         raise AcceptanceError('ambiguous session')
     if any(c['kind'] not in ('primary', 'compaction') and not (require_review and c['kind'] == 'generate') for c in fresh):
         raise AcceptanceError('unexpected auxiliary model request')
+    if verify:
+        with closing(sqlite3.connect((lab / '.research' / (next(iter(ids))+'.sqlite3')).as_uri()+'?mode=ro', uri=True)) as db:
+            captured = db.execute('SELECT text FROM user_prompts ORDER BY id DESC LIMIT 1').fetchone()
+            if captured != (prompt,):
+                raise AcceptanceError('captured question did not match the submitted fixture')
+        # Only the final answer in the synthetic CLI stream, never a reasoning event,
+        # draft or first answer before idle repair. Cross-check it against session.context.
+        answer = next((e['part']['text'] for e in reversed(events) if e['type'] == 'text'), '')
+        if not answer or hashlib.sha256(answer.encode('utf8')).hexdigest() != answer_hash:
+            raise AcceptanceError('synthetic answer did not match the last idle record')
+        verify(next(iter(ids)), trace, reports[-1], answer)
     if restart:
         answer = next((e.get('part', {}).get('text', '') for e in reversed(events) if e['type'] == 'text'), '')
         markers = sum(s in answer for s in ('ORBIT-Z', 'COMET-X', 'LILAC-S'))
@@ -853,7 +899,7 @@ def check_synthesis(versions, view, previous=None):
             raise AcceptanceError('failed revision checks: ' + ', '.join(failed))
 
 
-def report(lab, session, *, require_stats=False, scenario=None, previous=None):
+def report(lab, session, *, require_stats=False, scenario=None, previous=None, audit=None, answer=None):
     path = lab / '.research' / (session+'.sqlite3')
     if not path.is_file():
         raise AcceptanceError('No research database')
@@ -894,6 +940,9 @@ def report(lab, session, *, require_stats=False, scenario=None, previous=None):
                         error_type='SD', n='24', origin='reported')
         if rows[0]['quote'].strip() != STATS_LINE or not expected.items() <= rows[0]['measurement'].items():
             raise AcceptanceError('incorrect synthetic measurement or sample size')
+    if scenario == 'assay':
+        fixtures.check_assays(versions, comparison, previous, audit, answer)
+        return state
     if scenario == 'synthesis':
         check_synthesis(versions, comparison, previous)
         return state
@@ -923,13 +972,48 @@ def report(lab, session, *, require_stats=False, scenario=None, previous=None):
 
 
 def main(mode):
+    if mode not in MODES:
+        raise AcceptanceError('unknown validation mode')
     with tempfile.TemporaryDirectory(prefix='local-acceptance-', dir=ROOT.parent) as tmp:
-        sources = ('.opencode/plugins/ichnia.js', 'bridge.py', 'measurements.py', 'validate_local.py', '.opencode/agents/research.md')
+        sources = ('.opencode/plugins/ichnia.js', 'bridge.py', 'measurements.py', 'validate_local.py', '.opencode/agents/research.md', 'validation_fixtures.py')
         fingerprints = {Path(name).name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()[:12] for name in sources}
         lab = prepare(Path(tmp), mode in ('--two-papers', '--three-papers'), staged=mode == '--three-papers',
                        queued=mode == '--queued', compact=mode == '--compact',
-                       review_loss=mode == '--deep-loss', clipped=mode == '--large-recovery')
-        print('launch sources', mode, fingerprints, flush=True)
+                       review_loss=mode == '--deep-loss', clipped=mode == '--large-recovery', control=mode == '--assay-control')
+        snapshot = hashlib.sha256()
+        for path in sorted(p for p in lab.rglob('*') if p.is_file() and 'papers' not in p.relative_to(lab).parts):
+            snapshot.update(path.relative_to(lab).as_posix().encode() + b'\0' + hashlib.sha256(path.read_bytes()).digest())
+        print('launch sources', mode, fingerprints, 'instrumented project', snapshot.hexdigest()[:12], flush=True)
+        if mode in ('--assay-synth', '--assay-control'):
+            sid = previous = None
+            for index, names in enumerate(fixtures.BATCHES):
+                fixtures.write_assays(lab, index)
+
+                def check_batch(session, trace, audit, answer):
+                    nonlocal previous
+                    previous = report(lab, session, scenario='assay', previous=previous, audit=audit, answer=answer)
+                    papers = [json.loads(p['state']['output']) for p in trace if p['tool'] == 'research_paper']
+                    if len(papers) != len(names) or any(bool(p.get('field_hints')) != (mode == '--assay-synth') for p in papers):
+                        raise AcceptanceError('unexpected assay reads or field hint exposure')
+
+                sid = run(lab, fixtures.assay_prompt(index), sid, check_quotes=3, quote_files=names, verify=check_batch)
+            return
+        if mode == '--comparison-synth':
+            first = '不联网，不提交。只调用一次 research_recall({})，答目前版本。'
+            sid = run(lab, first)
+            uri = (lab / '.research' / (sid+'.sqlite3')).as_uri()
+            with closing(sqlite3.connect(uri+'?mode=rw', uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                state = fixtures.seed_pages(lab, db, first)
+            run(lab, fixtures.PAGE_QUESTION, sid, check_quotes=1, quote_files=('paper47.md',),
+                verify=lambda _, *args: fixtures.check_pages(state, *args))
+            with closing(sqlite3.connect(uri+'?mode=ro', uri=True)) as db:
+                if ([json.loads(r[0]) for r in db.execute('SELECT state FROM versions')] != [state]
+                        or db.execute('SELECT count(*) FROM sources').fetchone()[0] != 60
+                        or [r[0] for r in db.execute('SELECT text FROM user_prompts ORDER BY id')] != [first, fixtures.PAGE_QUESTION]):
+                    raise AcceptanceError('read-only comparison changed research history')
+            report(lab, sid)
+            return
         if mode == '--pilot':
             run(lab, '不联网，不提交。仅调用 research_recall 回读一次，答版本号。')
             return
@@ -1081,11 +1165,13 @@ def main(mode):
         report(lab, sid, scenario='companion', previous=first)
 
 
+MODES = ('--pilot', '--stats', '--deep', '--deep-loss', '--queued', '--compact', '--resume', '--large-recovery', '--platform-clip',
+         '--dsers-synth', '--four-synth', '--assay-synth', '--assay-control', '--comparison-synth', '--two-papers', '--three-papers')
+
+
 if __name__ == '__main__':
-    modes = ('--pilot', '--stats', '--deep', '--deep-loss', '--queued', '--compact', '--resume', '--large-recovery', '--platform-clip',
-             '--dsers-synth', '--four-synth', '--two-papers', '--three-papers')
-    if len(sys.argv) != 2 or sys.argv[1] not in modes:
-        sys.exit('Explicit opt-in: ' + ', '.join(modes))
+    if len(sys.argv) != 2 or sys.argv[1] not in MODES:
+        sys.exit('Explicit opt-in: ' + ', '.join(MODES))
     try:
         main(sys.argv[1])
     except AcceptanceError as exc:

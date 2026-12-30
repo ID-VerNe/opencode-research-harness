@@ -330,13 +330,25 @@ def interpretation_signals(text, evidence, excluded):
             continue
         # Do not treat a question, quoted example, negation or hypothetical as an assertion.
         wrong = 'SE' if m['error_type'] == 'SD' else 'SD'
-        label = r'(?:标准误(?:差)?|standard error(?: of the mean)?|SEM?(?![A-Za-z]))' if wrong == 'SE' else r'(?:标准差|standard deviation|SD(?![A-Za-z]))'
-        subject = r'(?:误差(?:项|条)?|±(?:\s*' + re.escape(m['error']) + r')?|(?<![\d.])' + re.escape(m['error']) + r'|\berror(?: bar)?)'
+        sd = r'(?:标准差|standard deviation|(?<![a-z])SD(?![a-z]))'
+        se = r'(?:标准误(?:差)?|standard error(?: of the mean)?|(?<![a-z])SEM?(?![a-z]))'
+        label, expected = (se, sd) if wrong == 'SE' else (sd, se)
+        value = r'(?<![\d.])' + re.escape(m['error']) + r'(?![\d.]|[eE][+-]?\d)'
+        if m.get('unit'):
+            value += r'(?:\s*' + re.escape(m['unit']) + r')?'
+        subject = rf'(?:误差(?:项|条)?|±(?:\s*{value})?|{value}|\berror(?: bar)?)'
+        relation = r'\s*(?:是|为|表示|代表|指的是|标(?:注)?为|[:：=]|is|represents)\s*'
         for phrase in re.split(r'[。；;！!\n]', claim):
-            if re.search(r'不|未|无|若|假[设如]|能否|是否|可能|误[称判读]|错误|[？?]|\b(?:not|cannot|if|whether|incorrect|wrong|may|might)\b', phrase, re.I):
+            if re.search(r'若|假[设如]|能否|是否|可能|或|误[称判读]|错误|不正确|不成立|[？?]|\b(?:if|or|whether|incorrect|wrong|may|might)\b', phrase, re.I):
                 continue
-            if re.search(subject + r'\s*(?:是|为|表示|代表|指的是|标为|[:：=]|is|represents)\s*' + label, phrase, re.I):
-                conflicts.add(eid)
+            phrase = re.sub(subject + r'\s*(?:不是|并非|非)\s*' + expected + r'\s*[,，]?\s*而是\s*',
+                            '误差是', phrase, flags=re.I)
+            for clause in re.split('[，,]', phrase):
+                if re.search(r'不|未|无|并非|\b(?:not|cannot|never)\b', clause, re.I):
+                    continue
+                if (re.search(subject + relation + label, clause, re.I)
+                        or re.search(label + relation + value, clause, re.I)):
+                    conflicts.add(eid)
     return dict(error_type_conflicts=sorted(conflicts), condition_not_named=sorted(unnamed), strong_claim_lines=strong[:10])
 
 
@@ -642,7 +654,8 @@ def review_packet(db, state, args):
     if inserted.rowcount and args.get('deep'):
         # Persist the initial answer in the request transaction. A process may
         # exit after accepting the command but before reserving its first call.
-        initial = dict(calls=0, candidates=candidates, done=False, rounds=[])
+        initial = dict(calls=0, candidates=candidates, done=False, rounds=[],
+                       question_sha256=hashlib.sha256(args['question'].encode('utf8')).hexdigest())
         db.execute('INSERT INTO review_journal(request_id,version,state) VALUES (?,?,?)',
                    (args['request_id'], args['version'], json.dumps(initial, ensure_ascii=False)))
     if not inserted.rowcount:
@@ -651,10 +664,11 @@ def review_packet(db, state, args):
         if saved:
             journal = json.loads(saved['state'])
             if (not journal.get('done') and args.get('deep') and type(journal.get('calls')) is int
+                    and journal.get('question_sha256') == hashlib.sha256(args['question'].encode('utf8')).hexdigest()
                     and journal.get('candidates', {}).get('C0') == answer):
                 packet['journal'] = journal
                 return packet
-        raise ValueError('本轮独立复查预算已用完，不重复请求。')
+        raise ValueError('复查预算已用完，或断点缺少匹配的原问题、版本或回答，不重复请求。')
     return packet
 
 
@@ -875,15 +889,23 @@ def process(db, op, args, question=None, prompt=None):
             if not db.execute('SELECT 1 FROM review_requests WHERE request_id=? AND version=?', (rid, target)).fetchone():
                 raise ValueError('复查请求或版本不匹配。')
             saved = db.execute('SELECT state FROM review_journal WHERE request_id=? AND version=?', (rid, target)).fetchone()
-            prior = json.loads(saved[0]) if saved else {'calls': 0}
+            if not saved:
+                raise ValueError('没有深度复查断点。')
+            prior = json.loads(saved[0])
             calls = prior.get('calls')
             if prior.get('done') or type(calls) is not int or args.get('expected_calls') != calls:
                 raise ValueError('复查进度已变化或缺少预算记录。')
+            pool = args['state'].get('candidates')
+            if (not prior.get('question_sha256') or not isinstance(pool, dict)
+                    or not prior['candidates'].items() <= pool.items()
+                    or any(k not in ('C0', 'C1', 'C2', 'C3') or not isinstance(v, str) or not v.strip()
+                           for k, v in pool.items())):
+                raise ValueError('断点缺少原问题或候选已变化，不能覆盖既有回答。')
             if args.get('reserve'):
                 if calls >= 8:
                     raise ValueError('深度复查累计调用预算耗尽。')
                 calls += 1
-            state = args['state'] | {'calls': calls}
+            state = args['state'] | {'calls': calls, 'question_sha256': prior['question_sha256']}
             db.execute('INSERT INTO review_journal(request_id, version, state, updated) VALUES (?,?,?,CURRENT_TIMESTAMP) '
                         'ON CONFLICT(request_id) DO UPDATE SET state=excluded.state, updated=CURRENT_TIMESTAMP',
                        (rid, target, json.dumps(state, ensure_ascii=False, separators=(',', ':'))))

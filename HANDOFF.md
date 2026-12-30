@@ -8,7 +8,16 @@
 
 以下路径均相对工作区根目录。`Ichnia/`、`opencode/` 源码及 OpenCode 全局配置均未修改。
 
-### 最新增量（2026-12-30，接手基线 `451a92c`，本轮未提交、未推送）
+### 最新增量（2026-12-30，接手基线 `a65ab2f`，本轮未提交、未推送）
+
+接手时 `master`、`origin/master` 和 GitHub 的 `master` 一致，工作区干净。以下相对 `ResearchLab/`；保留全部修改和未跟踪文件。最新结果优先看第 3 节开头与 [VALIDATION.md](ResearchLab/VALIDATION.md)，接续看第 4 节。
+
+- `validation_fixtures.py`（新增未跟踪，勿漏掉）：`write_assays`、`assay_key`、`check_assays`、`revision_signals` 实现两批虚构 PDF、表格、统计句及反例的独立答案核验；`seed_pages`、`check_pages` 预置 60 条，核对六页、E47、整版分段和唯一完整引文。验收模块不复制进模型项目。
+- `validate_local.py`：`prepare`、`run`、`report`、`main` 增加 `--assay-synth`、`--assay-control`、`--comparison-synth`，记录启动时原文件及插桩后项目指纹，对照 CLI 终答和 idle 摘要、实际原问题，拒绝 Windows 批处理多行参数。`stats_labels`、`stats_gaps` 区分虚构统计题的肯定、倒装、否定、问句和错答。
+- `bridge.py`：`interpretation_signals` 扩展明确的 SD/SE 颠倒检查；`review_packet`、`process` 的 `review_checkpoint` 绑定原问题摘要，防止覆盖或删除候选。`.opencode/plugins/ichnia.js` 的 `deepReview` 对恢复的候选重新审计，预算不变。
+- `test_bridge.py` 增补正反例，`README.md`、`VALIDATION.md` 和根目录 `HANDOFF.md` 同步说明。已开脱敏 [#27](https://github.com/ID-VerNe/opencode-research-harness/issues/27)、[#28](https://github.com/ID-VerNe/opencode-research-harness/issues/28)。
+
+### 历史增量（接手基线 `451a92c`，已包含在 `a65ab2f`）
 
 接手时 `master`、`origin/master` 和 GitHub `master` 一致，工作区干净。`.agents/AGENTS.md` 和 `.agents/skills/session-handoff/SKILL.md` 已由本地 `.git/info/exclude` 忽略，保持原样。以本节、第 3 节开头、第 4 节和 [最新验证记录](ResearchLab/VALIDATION.md) 为准，旧记录中的待办与 Git 状态只适用于当时。
 
@@ -61,7 +70,16 @@
 
 ## 3. 已验证状态
 
-**当前交接点：三个本地模型场景已按顺序结束。** 只用了指定本地 Qwen 和虚构材料。启动 SHA-256 前 12 位依次对应 `ichnia.js`、`bridge.py`、`measurements.py`、`validate_local.py`、`research.md`：`bd7074ef353d` / `3a7fb6fec12f` / `8544396eb212` / `b25a7bb1eee4` / `1bccee489a4f`。第三场与离线回归的 `measurements.py` 为 `e64cde80f2a3`，其余相同。完整分轮统计见 [最新验收](ResearchLab/VALIDATION.md)。
+**当前交接点：** 仅用指定本地 Qwen 和虚构材料串行验收；启动指纹、耗时、输入和缓存见 [最新验收](ResearchLab/VALIDATION.md)。下列主请求、实际助手均匹配；辅助生成、压缩请求和完成压缩均为 0。
+
+- `validate_local.py --assay-synth` 首测 9/9，v1 三条逐字段 35/35、整行引文 3/3；`failed assay checks: condition`，R1 未逐字保留。另有一次无效读取、一次提交拒绝和一次自动纠正。多行问题复测 2/2，只回读，`missing or inconsistent evidence`。临时 `.cmd` 重现 582 字符只传 42。当前版已改为单行条件，批处理转发两批问题和分页问题逐字一致。**尚未实跑修正后的字段场景和无提示对照**，不能声称第二批反证修订已经模型验证。
+- `validate_local.py --comparison-synth` 首测 15/15，六页、60 条、E47 原文和完整快照回读均通过，唯一直接引文编号 E47，`matched`。整份终答精确比对失败：`answer did not quote only the late serum result`。已明确终答格式并加脱敏诊断，断言未改。
+- **分页复测通过，无改动无需再跑。** `--comparison-synth` 插桩后项目 `7f468027f862`，15/15。模型按序单独回读 12 次，6 页核对 60/60、单取 E47、整版 26,315 字符共 3 段，唯一终答与 E47 整行引文和编号完全一致，v1 `matched`。版本、来源及两条问题核对通过。读取轮累计输入 255,638，单步峰值 32,575，缓存读取 234,989；没有自然压缩。60 条由脚本预置，不能推断 60 篇真实材料提取率。全部后台任务已结束。
+- 交付命令见本节下方：`node --check .opencode/plugins/ichnia.js` 通过，`test_bridge.py -v` 86/86（11.126 秒），`node --test test_plugin.mjs` 9/9（146.937 秒）。Node 使用模拟平台、真实桥接和隔离的插件子进程。根目录 `git -c core.safecrlf=false diff --check` 通过；另查未跟踪验收模块无行末空白。
+
+### 历史验证：`a65ab2f` 已包含的重启、裁剪与复查
+
+只用了指定本地 Qwen 和虚构材料。启动 SHA-256 前 12 位依次对应 `ichnia.js`、`bridge.py`、`measurements.py`、`validate_local.py`、`research.md`：`bd7074ef353d` / `3a7fb6fec12f` / `8544396eb212` / `b25a7bb1eee4` / `1bccee489a4f`。第三场与离线回归的 `measurements.py` 为 `e64cde80f2a3`，其余相同。完整分轮统计见 [验证记录](ResearchLab/VALIDATION.md)。
 
 - `validate_local.py --resume` 通过：三次独立启动，主请求与助手各 15/15，第三轮按四次单独调用依次取修订、历史、反证、长约束，三标记齐全，版本和来源均保持 2。混合历史版本的只读终答审计 `unavailable`。
 - `validate_local.py --platform-clip` 通过：主请求与助手各 14/14，真实首段裁剪标记 1 次，重取索引，按 6,000 字符读 v1 / v2 各三段，摘要和长度均通过，提交 1 次，v2 `matched`。恢复轮输入总计 392,646、单步峰值 51,710，无压缩。
@@ -217,13 +235,15 @@ node --test test_plugin.mjs
 
 ## 4. 未完成事项与下一步第一条指令
 
-1. 先读最新验收和 README，在根目录执行 `git status --short --untracked-files=all -- ResearchLab AGENTS.md HANDOFF.md .agents`，核对 HEAD、未提交修改与指纹。P1 从 `validate_local.py` 的 `prepare`、`run`、`check_synthesis`、`report` 着手，增加隔离虚构验收：不同句式与表格、分批加入明确反证及配套副本，分别核对分项绑定、独立反证分组、修订理由与终答引文。用固定版比较页验证第 40 条以后证据能进入回答。先离线测试再串行实跑，不能把提示条数算作已绑定数。不要重复已通过的双论文、三论文修订、注入裁剪、强化重启、平台裁剪和无改动的 `--deep`。
-2. P3 对 `stats_gaps`、`compare_stats` 增加虚构正反例（明确 SD、倒装、否定 SE、只提术语、真正颠倒），保留不确定性。在独立场景验证出现多个候选时的筛除和选优。仅完整隔离 OpenCode 进程异常中断后同一命令 ID 重入算服务恢复，核对旧调用预留和 8 次累计上限，不得终止用户进程。P2 默认 256k 自然压缩、隔日续研和历史约束恢复另验，不能用累计输入或低阈值压缩代替。
+1. 先读最新验收和 README，在根目录执行 `git status --short --untracked-files=all -- ResearchLab AGENTS.md HANDOFF.md .agents`，核对 HEAD 和本轮修改。进入 `ResearchLab/`，执行 `uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 validate_local.py --assay-synth`，从单行问题复测开始。根据 `assay checks`、`condition diagnostics` 逐项定位，保留精确字段、逐字条件、两批修订及整行终答断言。随后同一版用 `--assay-control` 串行对照，记录启动指纹和分项结果。不要重复已通过且无改动的场景。
+2. P3 已增补 `stats_gaps` 的语序和否定回归。下一步用独立虚构场景验多个真实候选的错误修复、反证保留和选优。仅完整隔离 OpenCode 进程异常中断后同一命令 ID 重入算服务恢复，核对原问题、原答、已有候选和 8 次累计上限，不得终止用户进程。P2 默认 256k 自然压缩、隔日续研和历史约束恢复另验，不能用累计输入或低阈值压缩代替。
 3. P4 按启动指纹记录输入、缓存、上下文峰值、失败提交、无效阅读及恢复成本。交付前执行第 3 节三条回归及根目录 `git -c core.safecrlf=false diff --check`，同步验证与交接。新问题先查现有 Issue，确属新增则用 `gh issue create` 脱敏建单。未授权全局安装、批量付费或大规模模型测试，60 篇真实论文分析仍待验。
 
-**下一轮交接提示词：** 阅读 HANDOFF.md 继续执行。按第 4 节从 P1 新字段及分页的虚构验收接续。仅用 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 串行验收；私有材料只向指定本地 research 智能体离线开放，开发会话仅看脱敏统计。保留未提交修改、未跟踪文件、数据库、上游和全局设置。未经用户明确授权不要提交或推送。
+**下一轮交接提示词：** 阅读 HANDOFF.md 继续执行。按第 4 节从 P1 单行问题的 `--assay-synth` 接续。仅用 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 串行验收；私有材料只向指定本地 research 智能体离线开放，开发会话仅看脱敏统计。保留未提交修改、未跟踪文件、数据库、上游和全局设置。未经用户明确授权不要提交或推送。
 
 ## 5. 关键约束与已排雷事项
+
+- 本机 OpenCode 入口为 `.CMD`；验收问题用单行，不再试多行参数。旧深度复查断点缺原问题摘要时保留并拒绝续跑。旧结果只有 `missing_sd_explanation` 统计，不能推断当时一定答错或肯定属于误判。
 
 - 每个场景核对 `providerID=magpie`、`id=group/local-origin-qwen4-35b-a3b`、`variant=xhigh`，涵盖主请求、辅助生成、压缩请求、实际助手及完成压缩记录。路由不符就停止。一次只跑一个模型场景。公开联网验证必须另开专用会话；私有正文、数据库、凭据和模型思维链不得进入开发日志、Issue 或交接。
 - 保存全部原有未提交修改和未跟踪文件，尤其 `.agents/`。不改上游、全局设置或模型档位，不主动压缩开发会话。自动纠正最多一次，不能放宽引号、精度、单位、版面与同源校验。无法绑定的数字保留 `unbound_reason` 及相应编号待查项。不要把低阈值压缩、重启、模拟丢回复、插件子进程重启混作同一种验收。

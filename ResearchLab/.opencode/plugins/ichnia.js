@@ -393,7 +393,7 @@ async function deepReview(call, packet, version, requestId, generate) {
   }
   // Recheck restored candidates too, including journals created before this rule.
   for (const [id, text] of Object.entries(candidates)) {
-    if (!candidateAudits[id]?.interpretation) {
+    if (journal || !candidateAudits[id]?.interpretation) {
       const check = await bridge('audit', call.sessionID, { version, text }, call.signal)
       if (check.status !== 'matched') throw new Error('audit')
       candidateAudits[id] = auditOf(check)
