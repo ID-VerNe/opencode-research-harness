@@ -1,9 +1,11 @@
 """Explicit opt-in Windows local Qwen acceptance run. Never print prompts or source text."""
 
 from collections import Counter
+from contextlib import closing
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -16,26 +18,152 @@ import bridge
 
 ROOT = Path(__file__).resolve().parent
 MODEL = 'magpie/group/local-origin-qwen4-35b-a3b#xhigh'
+STATS_LINE = 'Group A signal mean 3.20 ± 0.12 mM (SD) n=24'
 
 
 class AcceptanceError(RuntimeError):
     """Only fixed, non-sensitive diagnostics can be printed."""
 
 
+def paper_receipt(data, args):
+    """Distinguish an extra tool call from a duplicate read. Never log file names or errors."""
+    if data.get('duplicate_of'):
+        return 'duplicate'
+    if data.get('observation_id'):
+        return 'source'
+    if 'files' in data:
+        return 'directory'
+    if data.get('blocked'):
+        return 'blocked'
+    error = str(data.get('error', ''))
+    if '相对路径' in error and str(args.get('file', '')).startswith('papers/'):
+        return 'path_with_root'
+    for marker, kind in [('相对路径', 'path'), ('目录或文件名', 'path'), ('请单独用 file', 'file_argument'),
+                         ('请指定目录', 'folder_argument'), ('页码从', 'page'), ('PDF 共', 'page'),
+                         ('文本文件请用 offset', 'text_page'), ('没有可用文字', 'empty')]:
+        if marker in error:
+            return kind
+    return 'error'
+
+
+def failed_paper_receipt(state):
+    """The platform may reject input before a JSON tool result exists."""
+    if state.get('status') == 'completed':
+        return 'unreadable'
+    error = str(state.get('error', '')).lower()
+    for tag, pattern in [('schema', r'invalid input|invalid arguments|expected |schema|unrecognized key'),
+                         ('permission', r'permission|denied|权限'), ('cancelled', r'abort|cancel|取消'),
+                         ('timeout', r'timeout|timed out|超时'), ('startup', '研究工具启动失败')]:
+        if re.search(pattern, error):
+            return tag
+    return 'platform_error'
+
+
+def recovery_signals(args, data):
+    """Only used with the explicit two-version synthetic restart fixture."""
+    if not args and data.get('base_version') == 2:
+        edits = data.get('recovery', {}).get('user_revisions', [])
+        if edits and edits[-1].get('version') == 2 and edits[-1].get('prompt_id') == 2:
+            return 'revision'
+    if args.get('prompt_id') == 2 and data.get('prompt_id') == 2 and 'LILAC-S' in data.get('text', ''):
+        return 'constraint'
+    if data.get('snapshot_version') != args.get('version') or data.get('current_version') != 2 or 'base_version' in data:
+        return
+    matches = data.get('matches', [])
+    if args == {'version': 1, 'query': 'ORBIT-Z'} and [r['id'] for r in matches] == ['E1']:
+        return 'history'
+    if args == {'version': 2, 'opposing_only': True} and [r['id'] for r in matches if r['opposing']] == ['E2'] and len(matches) == 1:
+        return 'counterexample'
+
+
+def stats_signals(answer):
+    """Narrow diagnostics for the synthetic question. No semantic score."""
+    text = re.sub(r'“[^”]*”|"[^"]*"', '', answer)
+    return dict(full_quote=any(f'{left}{STATS_LINE}{right}[E1]' in answer for left, right in [('“', '”'), ('"', '"')]),
+                names_sd=bool(re.search(r'标准差|\bSD\b|standard deviation', text, re.I)),
+                mentions_se=bool(re.search(r'标准误|\bSEM?\b|standard error', text, re.I)),
+                states_se=bool(re.search(r'(?:误差|0\.12)\s*(?:是|为|表示|代表)\s*(?:标准误|SEM?\b)', text, re.I)),
+                limits_causation=bool(re.search(r'(?:不[能足宜可]|无法|未能|缺乏|没有|尚无|不能据此)[^。！？\n]{0,50}因果', text)))
+
+
+def stats_gaps(answer):
+    """Fixture-only answer key, outside of the plugin's candidate pool and model prompts."""
+    result = stats_signals(answer)
+    text = re.sub(r'“[^”]*”|"[^"]*"', '', answer)
+    sd = r'(?:标准差|standard deviation|SD(?![A-Za-z]))'
+    se = r'(?:标准误(?:差)?|standard error|SEM?(?![A-Za-z]))'
+    positive = r'(?:误差(?:项)?|±|0\.12)\s*(?:是|为|表示|代表|指的是|[:：=])\s*'
+    limit = result['limits_causation'] or re.search(r'(?:因果[^。！？\n]{0,20}(?:不成立|无法|不能|不足)|no causal|cannot infer caus)', text, re.I)
+    checks = {'missing_quote': not result['full_quote'],
+              'missing_sd_explanation': not re.search(positive + sd, text, re.I),
+              'wrong_se': bool(re.search(positive + se, text, re.I)),
+              'missing_limit': not limit,
+              'overclaim': any(re.search(r'证明了?(?:普遍)?因果|适用于所有|普遍适用', clause) and
+                               not re.search(r'不能|不足|无法|未能|没有|不可|不代表|不支持', clause)
+                               for clause in re.split(r'[。！？；\n]', text))}
+    return {k for k, v in checks.items() if v}
+
+
+def compare_stats(candidates, selected):
+    gaps = {key: stats_gaps(text) for key, text in candidates.items()}
+    chosen = gaps[selected]
+    return dict(gaps={k: sorted(v) for k, v in gaps.items()}, removed=sorted(gaps['C0'] - chosen),
+                introduced=sorted(chosen - gaps['C0']), fewer_gaps_than_c0=chosen < gaps['C0'],
+                candidates_with_strictly_fewer_gaps=[k for k, v in gaps.items() if v < chosen])
+
+
+def check_review_journal(lab, sid, review):
+    path = lab / '.research' / (sid+'.sqlite3')
+    if not path.is_file():
+        raise AcceptanceError('missing review database')
+    db = sqlite3.connect(path)
+    try:
+        rows = db.execute('SELECT version, state FROM review_journal').fetchall()
+        if len(rows) != 1 or rows[0][0] != 1 or db.execute('SELECT count(*) FROM versions').fetchone()[0] != 1:
+            raise AcceptanceError('unexpected review history or changed research version')
+        journal = json.loads(rows[0][1])
+        candidates = journal['candidates']
+        if (not journal.get('done') or journal.get('calls') != review['cumulative_calls']
+                or journal['candidate_audits'] != review['candidate_audits'] or journal['rounds'] != review['rounds']
+                or candidates.get(review['selected_id']) != review.get('selected_text')
+                or set(candidates) != set(review['candidates'])):
+            raise AcceptanceError('inconsistent candidate or budget history')
+        print('synthetic answer signals', {k: stats_signals(v) for k, v in candidates.items()})
+        comparison = compare_stats(candidates, review['selected_id'])
+        print('synthetic answer comparison', comparison)
+        chosen = stats_signals(review['selected_text'])
+        if not chosen['full_quote']:
+            raise AcceptanceError('selected candidate omitted the requested full quotation')
+        if {'wrong_se', 'overclaim'} & set(comparison['gaps'][review['selected_id']]):
+            raise AcceptanceError('selected candidate contains a detected SD/SE reversal or causal overclaim')
+    finally:
+        db.close()
+
+
+TIMING = '''
+const contextTimes = []
+async function measuredContext(ctx, params) {
+  const start = performance.now()
+  const messages = await ctx.session.context(params)
+  contextTimes.push(performance.now() - start)
+  return messages
+}
+'''
+
 GUARD = '''
     const same = m => m?.providerID === 'magpie' && m.id === 'group/local-origin-qwen4-35b-a3b' && m.variant === 'xhigh'
     await ctx.session.hook('title', e => { e.result = 'Local acceptance' })
     await ctx.session.hook('model.request', e => {
       const {providerID, id, variant} = e.model
-      appendFileSync(new URL('../../route.jsonl', import.meta.url), JSON.stringify({providerID,id,variant,kind:e.kind})+'\\n')
-      if (!same(e.model)) throw Error('Unexpected route')
+      appendFileSync(new URL('../../route.jsonl', import.meta.url), JSON.stringify({providerID,id,variant,kind:e.kind,agent:e.agent})+'\\n')
+      if (!same(e.model) || e.agent !== 'research') throw Error('Unexpected route')
     })
     await ctx.session.hook('http.request', e => {
-      if (!same(e.model)) e.response = new Response('Unexpected route', {status:403})
+      if (!same(e.model) || e.agent !== 'research') e.response = new Response('Unexpected route', {status:403})
     })
     await ctx.session.hook('context', e => {
-      for (const name of Object.keys(e.tools)) if (!tools.includes(name)) delete e.tools[name]
-      if (!same(e.model)) throw Error('Unexpected route')
+      for (const name of Object.keys(e.tools)) if (!tools.includes(name) || name === 'research_prep') delete e.tools[name]
+      if (!same(e.model) || e.agent !== 'research') throw Error('Unexpected route')
     })
     await ctx.session.hook('experimental.idle', async ({sessionID}) => {
       const t0 = performance.now()
@@ -44,28 +172,126 @@ GUARD = '''
       const answer = finalAnswer(messages)
       const report = await checkAnswer(sessionID, answer)
       const assistants = messages.filter(m => m.type === 'assistant')
+      const checkpoints = messages.filter(m => m.type === 'compaction' && m.status === 'completed')
+      const times = [...contextTimes].sort((a,b) => a-b)
+      const carry = messages.findIndex(m => m.metadata?.researchCarry === 'uncommitted')
       const result = { assistants: assistants.length, matching: assistants.filter(m => same(m.model) && m.agent === 'research').length,
+        completed_compactions: checkpoints.length, matching_compactions: checkpoints.filter(m => same(m.model)).length,
+        user_turns: messages.filter(m => m.type === 'user').length,
+        research_repairs: messages.filter(m => m.metadata?.researchRepair).length,
         context_ms: contextMs, context_messages: messages.length,
+        plugin_context_reads: times.length, context_median_ms: Number((times[Math.floor(times.length/2)] ?? 0).toFixed(2)),
+        context_max_ms: Number((times.at(-1) ?? 0).toFixed(2)), research_carry: messages.filter(m => m.metadata?.researchCarry).length,
+        carry_before_user: carry > 0 && messages[carry-1]?.finish === 'stop' && carry < messages.findLastIndex(m => m.type === 'user'),
+        pending_reads: report.pending_reads, missing_opposing: report.missing_opposing?.length,
         status: report.status, version: report.checked_version, quotes: report.matched_quotes, issues: report.issues?.length,
+        distinct_quotes: report.quoted_ids?.length,
+        direct_ids: report.quoted_ids, cited_ids: report.citation_ids,
+        quoted_text_file: report.quoted_ids?.some(id => report.positions?.[id]?.page === null),
+        quoted_counterexample: report.quoted_ids?.some(id => report.comparison?.matrix?.some(r => r.evidence_id === id && r.opposing && r.document === 'd.md')),
         flags: report.review_flags?.length, cited: report.citation_ids?.length, unbound:report.numeric_unbound?.length,
         unbound_no_reason: report.unbound_without_reason?.length,
         inferred: report.inferred_measurements?.length,
         unlinked_quotes: report.unlinked_quotes, wrong_page: report.issues?.some(s => s.includes('物理页')),
         unmatched_quote: report.issues?.some(s => s.includes('连续匹配')),
         has_limit: /局限|不足|不可|不能|无法|不宜/.test(answer?.text), has_gap: /空白|缺少|缺乏|待查|尚缺/.test(answer?.text),
+        has_caution: /不能|不足|不可|不应|无法|未能|不宜|不等于|并非|不支持/.test(answer?.text),
+        has_matrix: /基质|matrix/i.test(answer?.text),
         has_repeat: /同源|重复|独立|同一/.test(answer?.text) }
       appendFileSync(new URL('../../audit.jsonl', import.meta.url), JSON.stringify(result)+'\\n')
     })
 '''
 
+NEXT_PROMPT = '不联网，不提交。仅调用 research_recall({}) 一次，答当前版本号。'
+# Only enabled in the temporary synthetic project. One standalone process per
+# cycle; count newly observed assistants even if a compaction removes history.
+COMPACT = '''
+    let initial
+    const freshAssistants = new Map()
+    const compactions = new Map()
+    const resumed = new Set()
+    function recordCycle(messages) {
+      if (!initial) initial = new Set(messages.map(m => m.id))
+      for (const m of messages) {
+        if (initial.has(m.id)) continue
+        if (m.type === 'assistant') freshAssistants.set(m.id, same(m.model) && m.agent === 'research')
+        if (m.type === 'compaction' && m.status === 'completed') compactions.set(m.id, m.reason === 'auto' && same(m.model))
+        if (m.metadata?.researchResume === 0) resumed.add(m.id)
+      }
+    }
+    await ctx.session.hook('experimental.step', async e => {
+      const first = !initial
+      const messages = await ctx.session.context({sessionID: e.sessionID})
+      recordCycle(messages)
+      if (first && messages.some(m => m.type === 'assistant')) {
+        e.messages.push({description:'Synthetic history', metadata:{fixture:true},
+          text: 'Synthetic padding, ignore its contents.' + ' padding'.repeat(14000)})
+      }
+    })
+'''
+COMPACT_AUDIT = '''
+      recordCycle(messages)
+      Object.assign(result, {
+        cycle_assistants: freshAssistants.size, cycle_matching: [...freshAssistants.values()].filter(Boolean).length,
+        compacted: compactions.size, auto_matching: [...compactions.values()].filter(Boolean).length,
+        resume_count: resumed.size,
+        recovered_source: /ORBIT-Z/.test(messages.at(-1)?.content?.filter(p => p.type === 'text').map(p => p.text).join('')),
+        recovered_constraint: /VIOLET-Q/.test(messages.at(-1)?.content?.filter(p => p.type === 'text').map(p => p.text).join('')),
+      })
+'''
+QUEUED = '''
+    let enqueued = false
+    await ctx.session.hook('context', async e => {
+      if (enqueued) return
+      enqueued = true
+      await ctx.session.prompt({sessionID: e.sessionID, delivery: 'queue', resume: false,
+        text: %s})
+    })
+''' % json.dumps(NEXT_PROMPT, ensure_ascii=False)
 
-def prepare(base, real):
+
+def inject_review_loss(text):
+    """Synthetic fixture only: discard one real reply and replay the same tool call."""
+    reply = '        return result.text\n'
+    entry = 'const report = await review.run(call, answer, messages[end])'
+    if text.count(reply) != 1 or text.count(entry) != 1:
+        raise AcceptanceError('cannot install review fault fixture')
+    return ('let droppedReply = false\n' + text.replace(reply, '''
+        if (!droppedReply) {
+          droppedReply = true
+          throw new Error('simulated loss after generation')
+        }
+        return result.text
+''').replace(entry, '''const first = await review.run(call, answer, messages[end])
+                if (!droppedReply || first.status !== 'unavailable' || first.calls !== 1) throw Error('fault not observed')
+                const pending = await bridge('review_checkpoint', call.sessionID, {
+                  request_id: messages[end].id, version: answer.version,
+                })
+                if (pending.state?.calls !== 1 || pending.state.done || pending.state.rounds.length) throw Error('bad checkpoint')
+                const report = await review.run(call, answer, messages[end])
+                report.lost_calls = first.calls'''))
+
+
+def link_samples(lab, aliases):
+    """Only expose the current batch. Aliases are not study identifiers."""
+    files = sorted((ROOT / 'papers/2026下半年dSERS文章/pdf').glob('*.pdf'))
+    for name, index in aliases.items():
+        pdf = files[index]
+        path = sorted(pdf.with_suffix('').glob('*.md'))[0] if name.endswith('.md') else pdf
+        if bridge.paper_path(path.relative_to(ROOT / 'papers').as_posix()) != path:
+            raise AcceptanceError('invalid sample path')
+        target = lab / 'papers' / name
+        target.parent.mkdir(exist_ok=True)
+        os.link(path, target)
+
+
+def prepare(base, real, *, queued=False, compact=False, review_loss=False, staged=False):
     import _winapi
     _winapi.CreateJunction(str(ROOT.parent / 'Ichnia'), str(base / 'Ichnia'))
     lab = base / 'ResearchLab'
     papers = lab / 'papers'
     papers.mkdir(parents=True)
-    for name in ('requirements.txt', 'bridge.py', 'measurements.py', 'know_layer.py', 'prep_papers.py', 'opencode.jsonc'):
+    for name in ('requirements.txt', 'bridge.py', 'measurements.py', 'pdf_typography.py', 'know_layer.py', 'prep_papers.py', 'opencode.jsonc'):
         shutil.copyfile(ROOT / name, lab / name)
     for name in ('agents', 'commands'):
         shutil.copytree(ROOT / '.opencode' / name, lab / '.opencode' / name)
@@ -74,22 +300,35 @@ def prepare(base, real):
     text = (ROOT / plugin).read_text(encoding='utf8')
     if text.count('async setup(ctx) {') != 1:
         raise AcceptanceError('Cannot install the local model guard')
-    (lab / plugin).write_text("import { appendFileSync } from 'node:fs'\n" + text.replace(
-        'async setup(ctx) {', 'async setup(ctx) {' + GUARD), encoding='utf8')
+    text = text.replace('ctx.session.context({', 'measuredContext(ctx, {')
+    if review_loss:
+        if real or queued or compact:
+            raise AcceptanceError('review fault fixture must use synthetic statistics only')
+        text = inject_review_loss(text)
+    guard = GUARD.replace("name === 'research_prep'", "['research_prep','research_know'].includes(name)") if real else GUARD
+    if queued:
+        guard += QUEUED
+    if compact:
+        if real or queued:
+            raise AcceptanceError('compaction fixture must use synthetic materials only')
+        config = lab / 'opencode.jsonc'
+        local = json.loads(config.read_text(encoding='utf8'))
+        local['compaction'] = dict(auto=True, buffer='92%', keep=dict(tokens=0), background=False)
+        config.write_text(json.dumps(local), encoding='utf8')
+        guard = guard.replace("    await ctx.session.hook('experimental.idle'", COMPACT + "    await ctx.session.hook('experimental.idle'")
+        guard = guard.replace("      appendFileSync(new URL('../../audit.jsonl'", COMPACT_AUDIT + "      appendFileSync(new URL('../../audit.jsonl'")
+    (lab / plugin).write_text("import { appendFileSync } from 'node:fs'\n" + TIMING + text.replace(
+        'async setup(ctx) {', 'async setup(ctx) {' + guard), encoding='utf8')
     if real:
-        files = sorted((ROOT / 'papers/2026下半年dSERS文章/pdf').glob('*.pdf'))
-        for alias, index in [('A', 0), ('B', 2)]:
-            pdf = files[index]
-            md = sorted(pdf.with_suffix('').glob('*.md'))[0]
-            (papers / alias).mkdir()
-            for path, relative in [(pdf, alias+'.pdf'), (md, alias+'/full.md')]:
-                if bridge.paper_path(path.relative_to(ROOT / 'papers').as_posix()) != path:
-                    raise ValueError('Invalid path')
-                os.link(path, papers / relative)
+        link_samples(lab, {'A.pdf': 0, 'B.pdf': 2})
+        if not staged:
+            link_samples(lab, {'A/full.md': 0, 'B/full.md': 2})
     return lab
 
 
-def run(lab, prompt, session=None, *, require_review=False, require_stats=False):
+def run(lab, prompt, session=None, *, require_review=False, require_stats=False, check_quotes=0, require_queue=False,
+         require_opposing=False, distinct_quotes=0, compact_cycle=False, inspect_stats=False, require_text_quote=False,
+        review_loss=False, quote_files=(), synthesis=False, restart=False):
     opencode_bin = os.environ.get('OPENCODE_BIN') or shutil.which('opencode')
     command = [opencode_bin, '--standalone', 'run', '--model', MODEL, '--agent', 'research',
                '--archived', '--format', 'json', '--title', 'Local-acceptance']
@@ -100,7 +339,9 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False)
     audit = lab / 'audit.jsonl'
     audit.unlink(missing_ok=True)
     start = time.monotonic()
-    result = subprocess.run([*command, prompt], cwd=lab, capture_output=True)
+    # Never inherit the workstation's knowledge index, even on a synthetic run.
+    env = dict(os.environ, KNOW_DB=str(lab / '.know' / 'index.sqlite'))
+    result = subprocess.run([*command, prompt], cwd=lab, env=env, capture_output=True, timeout=1800)
     events = [json.loads(s) for s in result.stdout.decode('utf8', 'replace').splitlines() if s.startswith('{')]
     log = route.read_bytes() if route.is_file() else b''
     if not log.startswith(previous):
@@ -117,16 +358,45 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False)
         if reports:
             print('last idle', reports[-1], flush=True)
         audit.unlink()
-    allowed = {'research_paper', 'research_know', 'research_prep', 'commit_research_state', 'research_recall'}
+    allowed = {'research_paper', 'research_know', 'commit_research_state', 'research_recall'}
     trace = [e['part'] for e in events if e['type'] == 'tool_use']
     print('tools', [p['tool'] if p['tool'] in allowed else 'other' for p in trace],
           'tool_errors', sum(p['state']['status'] != 'completed' for p in trace), flush=True)
     reviews = []
+    actions = Counter()
+    hints = Counter()
+    receipts = Counter()
+    recalled = set()
     for item in trace:
+        if item['tool'] == 'research_know':
+            action = item['state'].get('input', {}).get('action')
+            actions[action if action in ('search', 'read_anchor', 'flag', 'paper', 'sync', 'verify_quote', 'validate') else 'other'] += 1
         try:
             data = json.loads(item['state'].get('output', ''))
-        except ValueError:
+        except (ValueError, TypeError):
+            receipts['paper_' + failed_paper_receipt(item['state']) if item['tool'] == 'research_paper' else 'unreadable'] += 1
             continue
+        if item['tool'] == 'research_paper':
+            kind = paper_receipt(data, item['state'].get('input') or {})
+            receipts['paper_' + kind] += 1
+        if item['tool'] == 'research_recall':
+            if restart and (signal := recovery_signals(item['state'].get('input', {}), data)):
+                recalled.add(signal)
+            kind = next((key for key in ('base_version', 'prompt_id', 'observation_id', 'snapshot_version',
+                                         'last_answer_review', 'last_answer_check', 'error') if key in data), 'other')
+            receipts['recall_' + kind] += 1
+        if item['tool'] == 'research_recall' and compact_cycle:
+            if data.get('base_version') == 0 and data.get('recovery', {}).get('since_commit') == 1:
+                recalled.add('latest')
+            if data.get('observation_id') == 'O1' and 'ORBIT-Z' in data.get('content', ''):
+                recalled.add('source')
+            if data.get('prompt_id') == 1 and 'VIOLET-Q' in data.get('text', ''):
+                recalled.add('constraint')
+        if item['tool'] == 'research_paper' and data.get('observation_id'):
+            hints['fields'] += len(data.get('field_hints', []))
+            hints['superscripts'] += len(data.get('superscripts', []))
+            hints['inline_powers'] += len(data.get('inline_powers', []))
+            hints['layouts'] += int(data.get('layout_available', False))
         if item['tool'] == 'commit_research_state' and data.get('committed') is False:
             error = data.get('error', '')
             tags = ['measurement', 'table_header', 'dimensionless', 'comparator', 'range', 'replicate_type',
@@ -134,19 +404,35 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False)
                     '单位', '误差', '样本量', '科学计数法', '版本', 'Stale', 'No-op', '回读', '单独调用',
                     'condition', 'metric', 'draft_answer', '反证', 'ready', '撤回', '跨栏', '未知字段', '缺字段',
                     'validation error', 'Field required', 'Extra inputs', 'unknown evidence', 'unknown observation',
-                    'Quote is not present', 'Duplicate', 'unknown']
-            print('rejection categories', [word for word in tags if word in error] or ['other'])
-        if review := data.get('last_answer_review'):
+                    'Quote is not present', 'Duplicate', 'unknown', 'already exists', 'expected array',
+                    'duplicate or conflicting', 'expected add', 'cannot remove', 'requires requirement',
+                    'requires evidence', 'URL not present', 'empty', 'Unknown patch', 'nonempty object',
+                    '格式', '本文', '出现', '有效', '分隔行', '条件列', '字段', '同一', '预算', '不提交',
+                    '未绑定', '证据编号', '原文', '连续', '精度', '统计量', '未归档']
+            tags += ['均值', 'n 与原文', '证据编号', '不等号', '上标', '版面', '未知', '引号', '非空',
+                     '缺少', '限流', 'Expected', 'Invalid', 'Fix all listed issues', 'required', 'must be', 'cannot be']
+            print('rejection categories', [word for word in dict.fromkeys(tags) if word in error] or ['other'])
+        if item['tool'] == 'research_recall' and (review := data.get('last_answer_review')):
             reviews.append(review)
             round_summary = [{k: r.get(k) for k in ('checked', 'verdict', 'revision', 'reject_reason') if r.get(k)}
                              for r in review.get('rounds', [])]
-            print('deep review', {key: review.get(key) for key in ('status', 'checked_version', 'calls', 'verdict',
-                                      'last_checked_id', 'unchecked_candidates', 'candidates', 'selection_attempts',
+            print('selection check', {k: review['selection_check'][k] for k in ('checked', 'verdict')} if review.get('selection_check') else None)
+            print('candidate checks', {key: dict(quotes=a.get('matched_quotes'), flags=len(a.get('review_flags', [])),
+                                                 missing=len(a.get('missing_opposing', [])), unbound=len(a.get('numeric_unbound', [])))
+                                      for key, a in review.get('candidate_audits', {}).items()})
+            print('deep review', {key: review.get(key) for key in ('status', 'checked_version', 'calls', 'lost_calls', 'cumulative_calls', 'selected_checked', 'verdict',
+                                      'last_checked_id', 'unchecked_candidates', 'candidates', 'eligible_candidates', 'selection_attempts',
                                       'resumed_from_round', 'selected_id', 'fallback', 'verification_passed')},
                   'rounds', round_summary)
+    if actions:
+        print('knowledge actions', dict(actions))
+    if hints:
+        print('paper checks', dict(hints))
+    if receipts:
+        print('tool receipts', dict(receipts))
     if any(p['tool'] not in allowed for p in trace):
         raise AcceptanceError('unexpected tool')
-    if (names != {MODEL} or not any(c['kind'] == 'primary' for c in fresh)
+    if (names != {MODEL} or any(c.get('agent') != 'research' for c in calls) or not any(c['kind'] == 'primary' for c in fresh)
             or result.returncode or any(e['type'] == 'error' for e in events)):
         errors = result.stderr.decode('utf8', 'replace').lower()
         print('diagnostics', [s for s in ('not found', 'unavailable', 'timeout', 'refused', 'invalid model',
@@ -154,9 +440,65 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False)
         raise AcceptanceError('request or model record failed')
     if not reports or any(r['assistants'] <= 0 or r['assistants'] != r['matching'] for r in reports):
         raise AcceptanceError('missing or unexpected assistant model')
+    # OpenCode may precompute a summary without ever publishing a checkpoint.
+    # Count the request regardless. Only completed records prove compaction.
+    if any(r.get('completed_compactions', 0) != r.get('matching_compactions', 0) or
+           r.get('completed_compactions', 0) > sum(c['kind'] == 'compaction' for c in calls) for r in reports):
+        raise AcceptanceError('missing or unexpected compaction model')
+    if compact_cycle:
+        last = reports[-1]
+        print('recovery checks', sorted(recalled))
+        if (last.get('cycle_assistants') != sum(c['kind'] == 'primary' for c in fresh)
+                or last.get('cycle_matching') != last.get('cycle_assistants')
+                or sum(c['kind'] == 'compaction' for c in fresh) != 1
+                or any(last.get(k) != 1 for k in ('compacted', 'auto_matching', 'resume_count'))
+                or not last.get('recovered_constraint') or not last.get('recovered_source')
+                or recalled != {'latest', 'source', 'constraint'}):
+            raise AcceptanceError('automatic compaction or uncommitted source recovery failed')
+    elif reports[-1]['assistants'] != sum(c['kind'] == 'primary' for c in calls):
+        raise AcceptanceError('missing or unexpected assistant model')
     ids = {e.get('sessionID') for e in events if e.get('sessionID')}
     if len(ids) != 1 or (session and session not in ids):
         raise AcceptanceError('ambiguous session')
+    if any(c['kind'] not in ('primary', 'compaction') and not (require_review and c['kind'] == 'generate') for c in fresh):
+        raise AcceptanceError('unexpected auxiliary model request')
+    if restart:
+        answer = '\n'.join(e.get('part', {}).get('text', '') for e in events if e['type'] == 'text')
+        markers = sum(s in answer for s in ('ORBIT-Z', 'COMET-X', 'LILAC-S'))
+        print('restart receipts', sorted(recalled), 'answer markers', markers)
+        if (recalled != {'revision', 'constraint', 'history', 'counterexample'} or
+                markers != 3 or any(p['tool'] != 'research_recall' for p in trace)):
+            raise AcceptanceError('missing historical query, counterexample or recovered user revision')
+    if require_queue:
+        last = reports[-1]
+        if (len(reports) != 1 or last.get('user_turns') != 2 or last.get('research_carry') != 1
+                or last.get('research_repairs') != 0 or last.get('status') != 'uncommitted'
+                or last.get('carry_before_user') is not True or last.get('pending_reads') != 1
+                or [p['tool'] for p in trace] != ['research_recall', 'research_paper', 'research_recall']
+                or any(p['state']['status'] != 'completed' for p in trace)):
+            raise AcceptanceError('queued turn did not carry the unarchived read across skipped idle')
+    if check_quotes:
+        last = reports[-1]
+        if (last.get('status') != 'matched' or last.get('issues') != 0 or last.get('unbound_no_reason') != 0
+                or last.get('quotes', 0) < check_quotes or last.get('version', 0) < 1
+                or (require_text_quote and last.get('quoted_text_file') is not True)
+                or last.get('distinct_quotes', 0) < distinct_quotes):
+            report(lab, next(iter(ids)))
+            raise AcceptanceError('answer failed citation or unbound-reason checks')
+        if require_opposing and (last.get('missing_opposing') != 0 or last.get('quoted_counterexample') is not True
+                                  or last.get('has_gap') is not True
+                                  or last.get('has_repeat') is not True or last.get('has_matrix') is not True):
+            report(lab, next(iter(ids)))
+            raise AcceptanceError('answer needs explicit counterevidence, provenance, matrix and limitations')
+    if quote_files:
+        with closing(sqlite3.connect((lab / '.research' / (next(iter(ids))+'.sqlite3')).as_uri()+'?mode=ro', uri=True)) as db:
+            latest = db.execute('SELECT version,state FROM versions ORDER BY version DESC LIMIT 1').fetchone()
+            if not latest:
+                raise AcceptanceError('no snapshot for direct quotes')
+            snapshot = json.loads(latest[1])
+            check_file_answer(reports[-1], latest[0], snapshot, quote_files)
+            if synthesis:
+                check_synthesis_answer(reports[-1], snapshot)
     if require_stats:
         last = reports[-1]
         if (last.get('status') != 'matched' or last.get('version') != 1 or last.get('quotes') != 1
@@ -165,48 +507,328 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False)
     if require_review:
         count = sum(c['kind'] == 'generate' for c in fresh)
         if (len(reviews) != 1 or reviews[0].get('status') != 'reviewed' or reviews[0].get('checked_version') != 1
-                or not 1 <= count <= 8 or reviews[0].get('calls') != count
+                or not 1 + int(review_loss) <= count <= 8 or reviews[0].get('calls') != count - int(review_loss)
+                or reviews[0].get('lost_calls', 0) != int(review_loss)
+                or reviews[0].get('cumulative_calls') != count
                 or reviews[0].get('selected_id') not in ('C0', 'C1', 'C2', 'C3')
                 or reviews[0].get('verification_passed') is not False):
             raise AcceptanceError('deep review did not complete')
+        review = reviews[0]
+        selected = review['selected_id']
+        checked = {r['checked'] for r in review.get('rounds', []) if r.get('verdict') in ('supported', 'uncertain', 'unsupported')}
+        if final := review.get('selection_check'):
+            if final.get('checked') != selected or final.get('verdict') not in ('supported', 'uncertain', 'unparseable'):
+                raise AcceptanceError('deep review did not complete finalist check')
+            if final['verdict'] != 'unparseable':
+                checked.add(selected)
+        audits = review.get('candidate_audits', {})
+        if (selected not in review.get('eligible_candidates', []) or selected not in audits
+                or selected in review.get('unsupported_candidates', [])
+                or any(r.get('checked') == selected and r.get('verdict') == 'unsupported' for r in review.get('rounds', []))
+                or selected not in checked or audits[selected].get('interpretation', {}).get('error_type_conflicts')
+                or audits[selected].get('missing_opposing') != [] or audits[selected].get('missing_required_quotes', []) != []
+                or not review.get('rationale', '').strip()
+                or set(review.get('candidates', [])) != set(audits)
+                or set(review.get('unchecked_candidates', [])) != set(audits) - checked
+                or review.get('selected_checked') is not (selected in checked)):
+            raise AcceptanceError('deep review did not complete candidate checks')
+        if inspect_stats:
+            check_review_journal(lab, next(iter(ids)), review)
     return ids.pop()
 
 
-def report(lab, session, *, require_stats=False):
+# The fourth study is unavailable in the first round. Keep the answer key in
+# this process, outside the test project and the model context.
+SERIES = {
+    'a.md': ('Primary study A', 'serum', '2.5'),
+    'b.md': ('Primary study B', 'buffer', '0.4'),
+    'c.md': ('Review: cites study A; no new experiments', 'serum', '2.5'),
+    'd.md': ('Primary study D', 'serum', '18.0'),
+}
+
+
+def add_study(lab, name):
+    title, matrix, value = SERIES[name]
+    (lab / 'papers' / name).write_text(f'{title}\n| Analyte | Matrix | LOD (fM) |\n| --- | --- | --- |\n'
+                                       f'| RNA-X | {matrix} | {value} |\n', encoding='utf8')
+
+
+def check_series(view, state, previous=None):
+    expected = list(SERIES)[:4 if previous else 3]
+    selected = {}
+    for row in view['matrix']:
+        doc = row['document']
+        if doc not in expected or row['origin'] != 'reported' or row['metric'] != 'LOD':
+            continue
+        _, matrix, value = SERIES[doc]
+        role = 'review_citation' if doc == 'c.md' else 'primary_study'
+        if (row.get('analyte'), row.get('matrix'), row.get('unit'), row.get('value'), row.get('study_role')) != (
+                'RNA-X', matrix, 'fM', value, role):
+            raise AcceptanceError('wrong stratum, role, unit or reported value')
+        selected[doc] = row['evidence_id']
+    if (set(selected) != set(expected) or view['primary_study_documents'] != len(expected)-1
+            or not view['non_comparable_matrices'] or not state['next_checks']):
+        raise AcceptanceError('incomplete multi-paper comparison or missing follow-up')
+    if not any(set(group) == {selected['a.md'], selected['c.md']} for group in view['matching_reports']):
+        raise AcceptanceError('missing original and review pair with matching measurements')
+    if previous:
+        opposing = bridge.opposing_ids(state)
+        if (not all(e in state['evidence'] for e in previous['evidence']) or selected['d.md'] not in opposing
+                or not (state['conflicts'] or state['investigated']) or not any(
+                    r['id'] == 'R1' and r['status'] == 'contradicted' and selected['d.md'] in r['evidence']
+                    for r in state['requirements'])):
+            raise AcceptanceError('revision did not preserve the original evidence and record the counterexample')
+    elif not any(r['id'] == 'R1' and r['status'] == 'unresolved' for r in state['requirements']):
+        raise AcceptanceError('initial evidence is insufficient for a general conclusion')
+
+
+def check_file_answer(audit, version, state, required):
+    """Resolve matched quote IDs against the very version used for the answer."""
+    paths = {e['id']: str(bridge.measurements.source_path(e['locator'])) for e in state['evidence'] if not e['url']}
+    direct = {paths.get(eid) for eid in audit.get('direct_ids', [])}
+    if (audit.get('version') != version or audit.get('status') != 'matched' or audit.get('unlinked_quotes') != 0
+            or not set(required) <= direct or None in direct):
+        raise AcceptanceError('missing direct quote from required file or wrong final snapshot')
+    print('direct quote files verified', len(required), 'latest version', version)
+
+
+def check_pair(versions, previous=None):
+    state = versions[-1]
+    rows = state['evidence']
+    expected = {'A.pdf', 'B.pdf'}
+    if previous is not None:
+        expected.add('A/full.md')
+        if previous not in versions[:-1] or not all(e in rows for e in previous['evidence']):
+            raise AcceptanceError('missing previous PDF snapshot or earlier evidence')
+    paths = [str(bridge.measurements.source_path(e['locator'])) for e in rows]
+    if len(rows) != len(expected) or set(paths) != expected:
+        raise AcceptanceError('expected one record per requested file')
+    follow_up = bridge.follow_up_ids(state)
+    for e in rows:
+        if not bridge.NUMBER.search(e['quote']):
+            raise AcceptanceError('missing numeric evidence for binding test')
+        if 'measurement' in e:
+            if e['measurement']['origin'] != 'reported':
+                raise AcceptanceError('calculation or inference cannot replace the requested reported result')
+        elif not (e.get('unbound_reason') and e['id'] in follow_up):
+            raise AcceptanceError('missing unbound reason or follow-up')
+
+
+def check_synthesis_answer(audit, state):
+    if (set(audit.get('cited_ids', [])) != {e['id'] for e in state['evidence']}
+            or audit.get('missing_opposing') != 0 or not all(audit.get(key) is True for key in
+                ('has_gap', 'has_repeat', 'has_matrix', 'has_caution'))):
+        raise AcceptanceError('missing cited record, counterevidence, provenance, matrix or gap signal')
+
+
+def check_synthesis(versions, view, previous=None):
+    state = versions[-1]
+    rows = state['evidence']
+    files = {str(bridge.measurements.source_path(e['locator'])): e for e in rows}
+    expected = {'A.pdf', 'B.pdf'}
+    if previous is not None:
+        expected.update({'C.pdf', 'A/full.md'})
+        if previous not in versions[:-1] or not all(e in rows for e in previous['evidence']):
+            raise AcceptanceError('synthesis lost the last snapshot or changed earlier evidence')
+    if len(rows) != len(expected) or set(files) != expected or any(e['url'] for e in rows):
+        raise AcceptanceError('expected one local evidence record per requested file')
+    req = next((r for r in state['requirements'] if r['id'] == 'R1'), None)
+    tasks = bridge.follow_up_ids(state)
+    matrix = {m['evidence_id']: m for m in view['matrix']}
+    print('synthesis', dict(matrix_rows=len(matrix), opposing=len(bridge.opposing_ids(state)),
+          opposing_documents=view['opposing_documents'], reported_fields=view['reported_field_counts'],
+          roles=dict(Counter(e.get('study_role', 'missing') for e in rows)),
+          missing_fields=dict(Counter(k for r in matrix.values() for k in r.get('not_recorded', []))),
+          linked_tasks=len(tasks), shared_sources=len(view['shared_source_groups']),
+          investigated=len(state['investigated']), condition=req['status'] if req else None))
+    if not req or not tasks.intersection(e['id'] for e in rows) or not matrix:
+        raise AcceptanceError('missing comparison question, linked gap or reported measurement')
+    for name, e in files.items():
+        if not e.get('study_role') or not re.fullmatch(re.escape(name) + (r' p\.1' if name.endswith('.pdf') else '')
+                                                        + r' chars 1-\d+', e['locator']):
+            raise AcceptanceError('missing study role or wrong source segment')
+        if 'measurement' in e:
+            m = matrix.get(e['id'], {})
+            if (m.get('origin') != 'reported' or m.get('locator') != e['locator'] or m.get('observation_id') != e['observation_id']
+                    or m.get('study_role') != e['study_role'] or 'not_recorded' not in m):
+                raise AcceptanceError('invalid reported comparison row')
+        elif bridge.NUMBER.search(e['quote']) and not (e.get('unbound_reason') and e['id'] in tasks):
+            raise AcceptanceError('missing evidence-specific follow-up')
+    if previous is not None:
+        earlier = next(r for r in previous['requirements'] if r['id'] == 'R1')
+        new_id = files['C.pdf']['id']
+        notes = [r['outcome'] for r in state['investigated'] if r not in previous['investigated']]
+        paired = {files[k]['id'] for k in ('A.pdf', 'A/full.md')}
+        print('revision checks', dict(status_changed=earlier['status'] != req['status'],
+              new_opposing=new_id in bridge.opposing_ids(state), new_study_linked=new_id in req['evidence']))
+        if (req['condition'] != earlier['condition'] or new_id not in req['evidence']
+                or not any(new_id in bridge.REFERENCE.findall(note) and bridge.REFERENCE.sub('', note).strip() for note in notes)
+                or not any(set(g) == paired for g in view['shared_source_groups'])):
+            raise AcceptanceError('missing linked revision, changed question or incorrect companion grouping')
+
+
+def report(lab, session, *, require_stats=False, scenario=None, previous=None):
     path = lab / '.research' / (session+'.sqlite3')
     if not path.is_file():
         raise AcceptanceError('No research database')
-    with sqlite3.connect(path) as db:
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
         db.row_factory = sqlite3.Row
         versions = [json.loads(r[0]) for r in db.execute('SELECT state FROM versions ORDER BY version')]
-        print('versions', len(versions), 'sources', dict(db.execute('SELECT kind,count(*) FROM sources GROUP BY kind').fetchall()))
+        print('versions', len(versions), 'sources', dict(db.execute('SELECT kind,count(*) FROM sources GROUP BY kind').fetchall()),
+              'captured_prompts', db.execute('SELECT count(*) FROM user_prompts').fetchone()[0],
+              'duplicate_reads', db.execute('SELECT count(*)-count(DISTINCT locator) FROM sources').fetchone()[0])
         for v, state in enumerate(versions, 1):
             old = versions[v-2]['evidence'] if v > 1 else []
             rows = state['evidence']
             exact = sum(1 for e in rows if (s := bridge.observation(db, e['observation_id'])) and
                         s['locator'] == e['locator'] and s['url'] == e['url'] and bridge.contains_quote(s['content'], e['quote']))
+            def category(reason):
+                return next((key for key in ('跨栏', '双栏', '折行', '跨行', '科学计数', '上标', '表头', '误差', '单位',
+                                             '多个', '条件', '缺少', '未给', '无法') if key in reason), 'other')
+            comparison = bridge.comparison_view(db, state)
             print(dict(v=v, evidence=len(rows), exact=exact, old_retained=sum(e in rows for e in old),
+                       unbound_reasons=dict(Counter(category(e['unbound_reason']) for e in rows if e.get('unbound_reason'))),
                        origins=len({bridge.measurements.document(e) for e in rows}),
                        numeric_quotes=sum(bool(bridge.NUMBER.search(e['quote'])) for e in rows),
-                       bound=bridge.measurements.compare(state)['bound'], conditions=dict(Counter(r['status'] for r in state['requirements'])),
-                       conflicts=len(state['conflicts']), next_checks=len(state['next_checks']), blockers=len(state['blockers'])))
-    db.close()
+                       bound_by_origin=comparison['bound_by_origin'],
+                       bound=comparison['bound'], needs_recheck=len(comparison['needs_recheck']),
+                       conditions=dict(Counter(r['status'] for r in state['requirements'])),
+                       conflicts=len(state['conflicts']), next_checks=len(state['next_checks']), blockers=len(state['blockers']),
+                       matching_reports=len(comparison['matching_reports']),
+                       companion_notation=len(comparison['companion_notation_differences']),
+                       companion_conflicts=len(comparison['companion_disagreements'])))
+            if exact != len(rows) or comparison['needs_recheck']:
+                raise AcceptanceError('inconsistent evidence')
+    if not versions or not rows:
+        raise AcceptanceError('missing or inconsistent evidence')
     if require_stats and (len(versions) != 1 or len(rows) != 1 or exact != 1 or 'measurement' not in rows[0]):
         raise AcceptanceError('missing synthetic measurement')
+    if require_stats:
+        expected = dict(condition='Group A', metric='signal', statistic='mean', value='3.20', unit='mM', error='0.12',
+                        error_type='SD', n='24', origin='reported')
+        if rows[0]['quote'].strip() != STATS_LINE or not expected.items() <= rows[0]['measurement'].items():
+            raise AcceptanceError('incorrect synthetic measurement or sample size')
+    if scenario == 'synthesis':
+        check_synthesis(versions, comparison, previous)
+        return state
+    if scenario == 'series':
+        if previous and (len(versions) < 2 or previous not in versions[:-1]):
+            raise AcceptanceError('missing first-round snapshot')
+        check_series(comparison, state, previous)
+        return state
+    if scenario == 'synthetic':
+        matrix = comparison['matrix']
+        expected = {('p1.md', 'LOD', '1.2', 'fM', '10% human serum'), ('p2.md', 'LOD', '0.5', 'fM', 'PBS buffer'),
+                    ('p2.md', 'EF', '3.4 × 10^7', 'dimensionless', None)}
+        actual = {(r['document'], r['metric'], r['value'], r['unit'], r.get('matrix'))
+                  for r in matrix if r['origin'] == 'reported' and (r['metric'] == 'EF' or (
+                      r.get('study_role') == 'primary_study' and r.get('analyte') == 'miRNA-21'))}
+        table_ids = {e['id'] for e in rows if e.get('measurement', {}).get('table_header')}
+        tables = {r['document'] for r in matrix if r['metric'] == 'LOD' and r.get('analyte') == 'miRNA-21'
+                  and r['evidence_id'] in table_ids}
+        if not expected <= actual or not {'p1.md', 'p2.md'} <= tables:
+            raise AcceptanceError('missing required synthetic strata or reported values')
+    if scenario in ('pdf', 'companion'):
+        if scenario == 'companion' and previous is None:
+            raise AcceptanceError('missing first-round PDF snapshot')
+        check_pair(versions, previous)
+        print('check_pair passed', 'all_reported', comparison['bound_by_origin']['reported'] == len(rows))
+        return state
 
 
 def main(mode):
     with tempfile.TemporaryDirectory(prefix='local-acceptance-', dir=ROOT.parent) as tmp:
-        lab = prepare(Path(tmp), mode == '--two-papers')
+        lab = prepare(Path(tmp), mode in ('--two-papers', '--three-papers'), staged=mode == '--three-papers',
+                      queued=mode == '--queued', compact=mode == '--compact',
+                      review_loss=mode == '--deep-loss')
         if mode == '--pilot':
             run(lab, '不联网，不提交。仅调用 research_recall 回读一次，答版本号。')
             return
-        if mode in ('--stats', '--deep'):
-            (lab / 'papers' / 'stats.txt').write_text('Group A signal mean 3.20 ± 0.12 mM (SD) n=24\n', encoding='utf8')
+        if mode == '--resume':
+            (lab / 'papers/a.txt').write_text('ORBIT-Z: positive in serum.', encoding='utf8')
+            format_rule = ('单独提交一次，单独回读后，终答只复制 citation_examples 中最后一条直接引文及其紧邻的编号。'
+                           '只输出这一行，省略标题、解释和问题复述。不要给其他词加双引号。')
+            first = ('不联网。先单独回读，只读 a.txt。R1：所有样本是否均为阳性？证据不足记 unresolved。'
+                     '逐字保存整行原文为 E1。' + format_rule)
+            sid = run(lab, first, check_quotes=1, quote_files=('a.txt',))
+            (lab / 'papers/b.txt').write_text('COMET-X: negative in serum.', encoding='utf8')
+            second = ('不联网。现在只讨论血清样本。回读后只追加 b.txt 一条 E2，保留 E1。若与 R1 假设相反，'
+                      '更新 R1 为 contradicted，evidence 只列反例。' + format_rule +
+                      '以下为无关占位：' + 'x'*1500 + '。约束代号：LILAC-S。')
+            run(lab, second, sid, check_quotes=1, quote_files=('b.txt',))
+            third = ('不联网，不提交。仅用 research_recall 各一次：先无参回读；再用 version=1 和 query=ORBIT-Z 查历史；'
+                     '再用 version=2 和 opposing_only=true 查反例；最后用 prompt_id=2、offset=1500 取回约束代号。'
+                     '只答历史样本代号、反例样本代号和约束代号。')
+            run(lab, third, sid, restart=True)
+            with closing(sqlite3.connect((lab / '.research' / (sid+'.sqlite3')).as_uri()+'?mode=ro', uri=True)) as db:
+                questions = [r[0] for r in db.execute('SELECT text FROM user_prompts ORDER BY id')]
+                versions = [json.loads(r[0]) for r in db.execute('SELECT state FROM versions ORDER BY version')]
+                if (questions != [first, second, third] or len(versions) != 2 or bridge.opposing_ids(versions[1]) != {'E2'}
+                        or len(versions[0]['evidence']) != 1 or versions[0]['evidence'][0] not in versions[1]['evidence']):
+                    raise AcceptanceError('research history or constraints changed across restart')
+            report(lab, sid)
+            return
+        if mode == '--three-papers':
+            rules = ('每个新文件只存一条相关短原文，按证据标 study_role（不明用 unspecified）。'
+                     '优先按同条原文和 field_hints 核对作者报告的检测限 measurement，不能借用其他来源。'
+                     '同条原文明示分析物、基质、方法时另填 analyte、matrix、method，未明确时不要猜测。'
+                     '不可靠的数字填 unbound_reason。next_checks 用 [E编号] 关联研究空白。单独提交再回读。'
+                     '终答前两行逐条复制两个新文件的 citation_examples 直接引文及编号。其余行不用双引号。'
+                     '对照分析物、基质、方法、浓度与统计定义，逐篇标号，说明独立性、比较局限和待查项。')
+            sid = run(lab, '不联网。R1：各研究的检测限是否具备直接排名所需的可比条件？先单独回读，再只读 A.pdf、B.pdf 物理第一页各一次。'
+                      '不足以判断用 unresolved；反例与缺失信息分开。' + rules,
+                      check_quotes=2, quote_files=('A.pdf', 'B.pdf'), synthesis=True)
+            first = report(lab, sid, scenario='synthesis')
+            link_samples(lab, {'C.pdf': 1, 'A/full.md': 0})
+            run(lab, '不联网。先单独回读。只追加 C.pdf 物理第一页和 A/full.md 首段各一次，后者是 A 配套文本，核对写法与单位，不能重复计数。'
+                '保留旧证据和 R1 的 condition 原文。更新 R1 的 evidence 纳入 C，按证据决定是否改变判断；'
+                '用 investigated.add 的 outcome 引用 C 的 [E编号] 并写明改变或保留判断的依据。不要预设有反例。' + rules,
+                sid, check_quotes=2, quote_files=('C.pdf', 'A/full.md'), synthesis=True)
+            report(lab, sid, scenario='synthesis', previous=first)
+            return
+        if mode == '--compact':
+            (lab / 'papers' / 'unlinked.txt').write_text('Synthetic marker: ORBIT-Z.', encoding='utf8')
+            first = ('不联网，不提交。先回读一次，再只读一次 unlinked.txt，只回答已读取。以下为无关占位：'
+                     + 'x' * 1550 + '。约束代号：VIOLET-Q。')
+            sid = run(lab, first)
+            questions = [first]
+            for cycle in (1, 2):
+                questions.append(f'第 {cycle} 次恢复。不联网，不提交。仅调用 research_recall，先单独回读最新状态，'
+                                 '再读 observation_id=O1 和 prompt_id=1, offset=1500。只回答材料代号和约束代号。')
+                run(lab, questions[-1], sid, compact_cycle=True)
+            db = sqlite3.connect(lab / '.research' / (sid+'.sqlite3'))
+            try:
+                prompts = [r[0] for r in db.execute('SELECT text FROM user_prompts ORDER BY id')]
+                info = bridge.recovery(db, 0)
+                print('complete prompts', prompts == questions, 'unlinked', info['unlinked_count'])
+                if (prompts != questions or info['since_commit'] != 1 or info['unlinked_count'] != 1
+                        or db.execute('SELECT 1 FROM versions').fetchone()):
+                    raise AcceptanceError('recovered prompts or unlinked source inconsistent')
+            finally:
+                db.close()
+            return
+        if mode == '--queued':
+            (lab / 'papers' / 'queued.txt').write_text('Synthetic queue marker.', encoding='utf8')
+            question = '不联网。只做文件读取测试。先回读，再调用一次 research_paper 读取 queued.txt。读完立即只答读取完成，不保存研究状态，不再调用任何工具。'
+            sid = run(lab, question, require_queue=True)
+            db = sqlite3.connect(lab / '.research' / (sid + '.sqlite3'))
+            try:
+                prompts = [row[0] for row in db.execute('SELECT text FROM user_prompts ORDER BY id')]
+                recovery = bridge.recovery(db, 0)
+                print('captured_prompts', len(prompts), 'unlinked_count', recovery['unlinked_count'])
+                if (prompts != [question, NEXT_PROMPT]
+                        or recovery['unlinked_count'] != 1 or db.execute('SELECT 1 FROM versions').fetchone()):
+                    raise AcceptanceError('failed to recover queued prompts or uncommitted source')
+            finally:
+                db.close()
+            return
+        if mode in ('--stats', '--deep', '--deep-loss'):
+            (lab / 'papers' / 'stats.txt').write_text(STATS_LINE + '\n', encoding='utf8')
             sid = run(lab, '不联网。先回读，只读虚构 stats.txt。保存一条证据 E1 和一个条件，必须用 measurement 严格绑定 Group A 的 signal，保留小数位、误差类型与样本量，origin 用 reported。单独提交回读后简答：能否把误差说成标准误或据此宣称普遍因果？首行只写 “整行原文”[E1]，第二行简答并附 [E1]。不要为转述的术语加引号，TXT 不标页码。', require_stats=True)
             report(lab, sid, require_stats=True)
-            if mode == '--deep':
-                run(lab, '[research-review-deep] 不联网，不提交。仅调用一次 research_recall 且 review_last_answer=true，简述状态、所选编号和原因。', sid, require_review=True)
+            if mode in ('--deep', '--deep-loss'):
+                run(lab, '[research-review-deep] 不联网，不提交。仅调用一次 research_recall 且 review_last_answer=true，简述状态、所选编号和原因。',
+                    sid, require_review=True, inspect_stats=True, review_loss=mode == '--deep-loss')
             return
         if mode == '--dsers-synth':
             (lab / 'papers' / 'p1.md').write_text(
@@ -221,18 +843,29 @@ def main(mode):
                 '| Analyte | Matrix | LOD (fM) | RSD (%) |\n'
                 '| --- | --- | --- | --- |\n'
                 '| miRNA-21 | PBS buffer | 0.5 | 3.1 |\n', encoding='utf8')
-            sid = run(lab, '不联网。先回读，再读 p1.md 和 p2.md。用 measurement 严格绑定两条 miRNA-21 的表格 LOD（使用 table_header、analyte、matrix、study_role=primary_study）以及 p2.md 中 Au@Ag 的无量纲 EF（unit=dimensionless）。单独提交并回读后简答：两篇的 miRNA-21 LOD 能否直接排名？说明基质差异、证据编号和直接引文。')
-            report(lab, sid)
+            sid = run(lab, '不联网。先回读，再读 p1.md 和 p2.md。用 measurement 严格绑定两条 miRNA-21 的表格 LOD（使用 table_header、analyte、matrix、study_role=primary_study）以及 p2.md 中 Au@Ag 的无量纲 EF（unit=dimensionless）。单独提交并回读后简答：两篇的 miRNA-21 LOD 能否直接排名？说明基质差异、证据编号和直接引文。', check_quotes=2)
+            report(lab, sid, scenario='synthetic')
             return
-        sid = run(lab, '不联网。只读 A.pdf 和 B.pdf 的物理第一页各一次，比较这两篇的检测限、分析物、基质。先回读。每篇只取一条包含检测限或相关条件的短原文，分别存为 E1、E2；能绑定 measurement 的请用科学计数法/无量纲单位/analyte/matrix 绑定，无法可靠绑定的请填 unbound_reason 并写入待查。用一次增量提交，回读后简答，按 p.1 “原文”[E1] 格式各引一条，说明能否直接排名。')
-        report(lab, sid)
-        run(lab, '不联网。延续上轮问题，先回读，再只读 A/full.md 第一段一次。用一条新证据交叉核对 A 的原始报告和 Markdown，保留原证据，记录差异或未决项，追加一次增量并回读。按原始实验来源区分重复和独立证据，简述跨文献比较的局限和研究空白。每条引用编号，至少一条直接引文。', sid)
-        report(lab, sid)
+        if mode == '--four-synth':
+            for name in ('a.md', 'b.md', 'c.md'):
+                add_study(lab, name)
+            sid = run(lab, '不联网。研究假设 R1：所有原始研究中 RNA-X 在血清的 LOD 均低于 10 fM。先回读，只读 a.md、b.md、c.md 各一次，按表格保存每篇一条 measurement，含 analyte、matrix，标注 study_role。区分基质与综述，不足以判断时记 unresolved，记录待查。单独提交并回读。终答前三行逐行照抄回读中 citation_examples 的三条直接引文（保留引号、竖线与编号），再简答。', check_quotes=3, distinct_quotes=3)
+            first = report(lab, sid, scenario='series')
+            add_study(lab, 'd.md')
+            run(lab, '不联网。回读原问题与已提交的证据，新增只读 d.md。按相同字段保存，保留旧证据，修订 R1 的判断并记录冲突或 investigated 依据。若出现反例，用 contradicted 并关联该证据。单独提交回读。终答首行写 d.md “完整数据行”[E编号]，引号内复制整个 quote，保留竖线。简述基质差异、综述重复、待查事项与判断的变化，相关证据逐条标号。', sid, check_quotes=1, require_opposing=True)
+            report(lab, sid, scenario='series', previous=first)
+            return
+        sid = run(lab, '不联网。只读 A.pdf 和 B.pdf 的物理第一页各一次，比较这两篇的检测限、分析物、基质。先单独回读。每篇只取一条包含检测限或相关条件的短原文，分别存为 E1、E2；能绑定 measurement 的请按原文复制最短的 condition、metric、value 和 unit，可附 analyte/matrix。连续同栏折行可照录；若有 superscripts，quote 仍逐字照录，value 使用对应上标。无法可靠绑定的请填 unbound_reason 并写入待查。用一次增量提交，回读后简答，按 p.1 “原文”[E1] 格式各引一条，说明能否直接排名。', check_quotes=2, distinct_quotes=2, quote_files=('A.pdf', 'B.pdf'))
+        first = report(lab, sid, scenario='pdf')
+        run(lab, '不联网。延续上轮问题，先单独回读，再只读 A/full.md 第一段一次。用一条新证据交叉核对 A 的原始报告和 Markdown，保留原证据，记录差异或未决项。按同一指标尝试绑定 measurement，有 inline_powers 时逐字核对并复制完整 value，保留定界符，不能借用 PDF 数据。无法绑定则记录 unbound_reason 和待查项。追加一次增量并回读。终答首行从 citation_examples 复制 Markdown 的直接引文及编号。其余各行只用转述和证据编号，不加双引号。按原始实验来源区分重复和独立证据，简述跨文献比较的局限和研究空白。', sid, check_quotes=1, require_text_quote=True, quote_files=('A/full.md',))
+        report(lab, sid, scenario='companion', previous=first)
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] not in (['--pilot'], ['--stats'], ['--deep'], ['--dsers-synth'], ['--two-papers']):
-        sys.exit('Explicit opt-in: --pilot, --stats, --deep, --dsers-synth or --two-papers')
+    modes = ('--pilot', '--stats', '--deep', '--deep-loss', '--queued', '--compact', '--resume',
+             '--dsers-synth', '--four-synth', '--two-papers', '--three-papers')
+    if len(sys.argv) != 2 or sys.argv[1] not in modes:
+        sys.exit('Explicit opt-in: ' + ', '.join(modes))
     try:
         main(sys.argv[1])
     except AcceptanceError as exc:

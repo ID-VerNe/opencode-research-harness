@@ -2,11 +2,21 @@
 
 ## 1. 任务目标与验收口径
 
-用户希望把 `Ichnia/harness` 的研究方法接入 OpenCode。已从试用版继续到本地模型验收。重点是按来源提交证据、纠正误引、保留不确定性、在原会话回读，普通开发目录不受影响。用户指定测试使用本地 `qwen4-35b-a3b-gsq-rco-iq3_xxs:xhigh`，OpenCode 模型引用为 `magpie/group/local-origin-qwen4-35b-a3b#xhigh`。
+在 OpenCode 的独立 `ResearchLab/` 项目接入 Ichnia，为约 60 篇 dSERS PDF 及配套 Markdown 提供按原文追溯、统计绑定、分批综合和长期复查；验收要求错引和无效增量被拒、旧版及反证可回读、复查预算可恢复、普通开发目录不受影响。模型验收仅用本地 `qwen4-35b-a3b-gsq-rco-iq3_xxs:xhigh`，OpenCode 引用为 `magpie/group/local-origin-qwen4-35b-a3b#xhigh`。
 
 ## 2. 已完成改动
 
 以下路径均相对工作区根目录。`Ichnia/`、`opencode/` 源码及 OpenCode 全局配置均未修改。
+
+### 最新增量（基线 `d96f6da`，未提交）
+
+- `ResearchLab/bridge.py`：`citation_check` 处理空引号、`interpretation_signals` 标识转述误差类型冲突；提交时核对未绑定数字的待查编号；`remember_revision`、`revision_prompts` 关联原问题；`review_packet` 原子保存初始候选；`paper_locator` 加速定位后核对全文，`paper` 拒绝缺文件的页码请求。
+- `ResearchLab/measurements.py`：近似号与复合单位边界；`compare` 的 `observation_id`、`not_recorded`、`reported_field_counts`、`opposing_records` 和 `opposing_documents`。`ResearchLab/.opencode/agents/research.md` 补充同源补录、待查编号、分段限制、条件不足和真实反例的区分。
+- `ResearchLab/.opencode/plugins/ichnia.js`：`lastPromptTokens`、`researchPromptId`、`read_budget`；`deepReview` 排除明确 SD/SE 冲突、选后无有效自检者及已否决者，处理取消和原命令重入。普通轮未增加独立复查。
+- `ResearchLab/validate_local.py`：`check_file_answer`、`check_pair`、`check_synthesis`、`check_synthesis_answer`、`recovery_signals`、`compare_stats`；新增 `--three-papers`、`--resume`。`ResearchLab/benchmark_local.py` 增加 `--duplicates`。
+- `ResearchLab/test_bridge.py`、`ResearchLab/test_plugin.mjs`、`ResearchLab/test_review_process.mjs`（新增未跟踪）：虚构回归和插件进程中断测试。`ResearchLab/README.md`、`ResearchLab/VALIDATION.md`、`AGENTS.md`、`HANDOFF.md` 同步使用和验证边界。此前未提交文件继续保留，见下方累计清单。
+
+### 累计文件清单
 
 - `AGENTS.md`：工作区入口。`ResearchLab/README.md`、`ResearchLab/启动科研模式.cmd` 和 `ResearchLab/papers/demo.md`：使用说明、Windows 入口与虚构示例。
 - `ResearchLab/opencode.jsonc`、`ResearchLab/.opencode/agents/research.md`、`ResearchLab/.opencode/commands/research.md`：默认 `research`，保留当前模型。研究模式只向模型展示研究工具、`websearch` 和 `question`（按可用性）。
@@ -14,10 +24,52 @@
 - `ResearchLab/.opencode/commands/research-check.md`：回答后立即执行 `/research-check`，调用 `research_recall({"check_last_answer":true})`。插件从 `ctx.session.context` 取上一轮实际回答与提交后单独回读的版本，避免模型自行重写待检文本。上下文缺失、版本不明或有多个不同的回读版本时返回 `unavailable`。
 - `ResearchLab/bridge.py`：按会话打开 SQLite；使用 Ichnia 的 `research_state.validate` 和 `state_delta.merge`，额外要求非空引文及精确匹配的 URL、位置。`citation_check` 检查 `[E1]` 和中英文双引号紧跟编号的引文，区分检索片段。草稿含带括号编号时一并检查，失败整次回滚。复核已发回答只读当时版本，不增加新版本。
 - `ResearchLab/requirements.txt`、`ResearchLab/test_bridge.py`、`ResearchLab/test_plugin.mjs`、`ResearchLab/.gitignore`：固定直接依赖、桥接和插件离线测试、排除私有材料与研究记录。插件测试在临时目录调用真实 uv 桥接器，OpenCode 上下文用虚构记录。
+- `ResearchLab/pdf_typography.py`（新增、未跟踪）、`ResearchLab/measurements.py`：同页字形与版面核对、公式及单位边界、`field_hints`、配套写法差异和 `matching_reports`。`ResearchLab/know_layer.py`、`ResearchLab/prep_papers.py`：目标段落与索引、离线边界。`ResearchLab/benchmark_local.py`：合成大库与 `--startup`。
+- `ResearchLab/.opencode/commands/research-review-deep.md`、插件 `deepReview`、桥接 `review_checkpoint`：候选逐条审计、明确否决、必需引文、选后复核与跨重试预算。`ResearchLab/validate_local.py`：路由、`check_pair`、`check_series`、`check_review_journal`、`paper_receipt` 及隔离压缩与丢回复验收。
 
 ## 3. 已验证状态
 
-**本次交付检查：** 插件语法通过，Python 27/27、Node 6/6 通过，`ResearchLab/benchmark_local.py` 通过。本机 PowerShell 已用指定模型 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 完成三项真实模型验收：
+**当前交接点：全部后台任务已收回，无待接收输出。** 以 [最新验收](ResearchLab/VALIDATION.md) 顶部的副本指纹、问题及计数为准。仅检查脱敏轨迹。没有重跑联网文献检索，早期公开论文联网试验不代表当前版本。
+
+在 `ResearchLab/` 已执行：
+
+```powershell
+node --check .opencode/plugins/ichnia.js
+uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 test_bridge.py -v
+node --test test_plugin.mjs
+```
+
+插件语法通过、Python 68/68（9.599 秒）、Node 9/9（139.403 秒）。根目录 `git -c core.safecrlf=false diff --check` 通过。下列验收及基准复用上方 uv 命令，将 `test_bridge.py -v` 替换为对应脚本及单个参数：
+
+- **P0 真实本地 `validate_local.py --two-papers` 通过当时检查**：主请求、助手各 16/16，两轮均 `matched`，v2 原文 3/3、作者报告值 3/3、保留 2/2、配套写法差异 1 组、未关联引号 0。一次文件调用 `unreadable` 原因未知。逐文件终答断言是该次之后增加的。
+- **P1 真实本地 `validate_local.py --three-papers` 工程检查通过**：主请求、助手各 14/14，分两批暴露三篇 PDF 和一份配套 Markdown，两轮直接引文分别核到两个指定文件，均 `matched`。v2 精确原文 4/4，3 条数字全部绑定为作者报告值，旧证据保留 2/2。R1 保持 `contradicted`，已记录新依据。4 条标为反证，含配套副本；3 条测量均未分项填对象、基质、方法和统计量。不能据此确认可比性、独立反例数或判断成立。后加的覆盖率和分组计数仅离线通过。
+- **P2 虚构材料、真实本地 `validate_local.py --resume`**：首次 7/7 主请求及助手，另有双引号缺编号，一次纠正后 `answer failed citation or unbound-reason checks`。提示只复制一条 `citation_examples` 后复测通过恢复检查。三次独立启动共 14/14 主请求及助手，无压缩，前两轮引文均 `matched`，v1 到 v2 保留 1/1，3 个问题全文相同。第三轮四种回执齐全，取回 3 个代号，跨版本只读终答审计 `unavailable`，未验证逐步串行顺序。真实大快照、默认窗口自然压缩和隔日恢复仍待验。
+- **P3 模拟平台和模型，真实子进程及 SQLite**：在第 3 次预留后终止测试子进程，同一命令 ID 重启取回 C1、再用 1 次，累计 4 次，完成后重入 0 次。取消不推荐；SD 明确误述为 SE 被剔除。完整 OpenCode 进程终止恢复和新选择逻辑下的 Qwen 质量变化未验收。
+- **P4 虚构基准**：`benchmark_local.py --duplicates` 的 5,000 来源查重 SQL 中位 10.85 ms（扫描）、0.0439 ms（索引）；`--startup` 基础 Python / uv 中位 194.22 / 768.67 ms。无参数基准 1,000 来源、250 证据、21 版本，提交 / 恢复中位 17.44 / 2.97 ms。保留工具执行前最新上下文检查。
+
+### 以下为历史结果，早期失败与待办以本节开头及第 4 节为准
+
+**前次接棒：** 真实 `--two-papers` 共 287.6 + 620.8 秒，指定主请求及助手各 15/15。v1 两条均绑定、终答 `matched`。v2 绑定从最初的 0/3 提升到本次 3/3，精确原文 3/3、旧记录 2/2、配套写法差异 1、待查 4。Markdown 直接引文匹配；另有 1 处双引号缺号，一次纠正后仍 `issues`，报 `answer failed citation or unbound-reason checks`。没有按 origin 细分该次 3 条绑定；`origins=2` 是来源文档数。请勿计为端到端通过。
+
+**后续补丁**：针对 [#14](https://github.com/ID-VerNe/opencode-research-harness/issues/14)，`bridge.citation_check` 提示缺号右引号的行号与全文序号，`repairProblem` 提醒保留已匹配引文。补充真实验收对首轮最后快照、每文件一条、报告值和待查项的要求，按 `bound_by_origin` 和阅读回执固定类别输出。虚构混合引号草稿实测 6/6，首次提交因引号被拒，修正后直接引文 1、未关联 0，未触发 idle。真实双论文暂未重跑这批补丁。`--deep-loss` 已通过同一进程、同一命令 ID 丢弃一次实际生成结果后重入：主请求及助手各 8/8、额外生成 4/4（丢 1 + 重入 3），选 C1，未见统计解释改善。终止进程后恢复仍待验。
+
+**最终回归**：在 `ResearchLab/` 运行 `node --check .opencode/plugins/ichnia.js`、`uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 test_bridge.py -v`、`node --test test_plugin.mjs`：语法通过，Python 58/58、Node 7/7。`git -c core.safecrlf=false diff --check` 通过。`benchmark_local.py` 模拟 1,000 来源和 250 证据，提交中位 26.22 ms，恢复 6.59 ms；`--startup` 基础 Python / uv 读虚构 MD 中位 237.98 / 928.74 ms。工作区原有未跟踪 `.agents/` 未动。保留全部未提交修改。
+
+**较早的抽测**：上个会话启动的双论文首轮实测绑定 2/2，含 1 处同页上标；第二轮引号未关联且脚本拒绝同路由压缩请求，v2 完整统计缺失。后续修复截短指数与行内公式单位，新增 LOD/LOQ 条件提示和跨文档 `matching_reports`。OpenCode 在交付提问后、工具前可能压缩，`compaction` 钩子补存当轮问题，`experimental.step` 恢复只读限制；不移植 Ichnia 主动清空历史的逻辑。
+
+**指定路由实测，虚构材料：** `--four-synth` 已通过两轮，4/4 绑定、3/3 旧记录保留、R1 从未决改为有反证。`--compact` 已在隔离低阈值下完成两次真实自动压缩，三条问题完整，未提交来源和长约束均恢复。`--deep` 首次发现 C1 丢失引文；修复后第二次重答因缺引文被拒，8 次额外请求，选 C0，选后复查 `uncertain`，C3 未审。`validate_local.py` 新增 `--deep-loss`，只在临时虚构材料项目丢弃第一次生成结果并用同一命令重入；不影响日常研究。各场景结果按启动时的隔离副本记录。
+
+**本次接续：** 先看 [接续验收](ResearchLab/VALIDATION.md)。已收回中断前的双论文与深度复查结果。新跑 `--queued` 和 `--dsers-synth` 均通过，后者 4/4 绑定、5 处直接引文、9 项人工提示。新增 `pdf_typography.py`、`field_hints`、四篇分批验收和大快照完整分段要求。普通引文始终取自原始 O，不用字段提示替代引文。深度复查可用首次选择后剩余的一次额度复核未审候选；`selection_check` 单列，累计上限仍为 8。
+
+**接续回归（基线 `d96f6da`，未提交）：** 插件语法、Python 45/45、Node 6/6 和 `benchmark_local.py` 通过。[最新验证记录](ResearchLab/VALIDATION.md) 优先于下方历史数据。各次试跑使用单独的项目副本，只代表启动时的代码。新增分开绘制的负号与指数数字核对、Markdown `inline_powers`、短引文 `citation_examples`。改动前双论文两轮均 `matched`，仅 1/2、1/3 条数字绑定，保留 2/2 旧证据。四篇虚构验收前两次均因终答未直接引用而停止。`benchmark_local.py --startup` 可重测 MD/TXT 读取使用基础解释器的开销。
+
+- P0–P1：`know_layer.py` 保留上标和版面，按目录同步 DOI，锚点校验文件和唯一性，仅目标段存为来源。`measurements.py` 与 `bridge.py` 核对同次 PDF 版面、表头和数字边界；历史绑定不满足当前要求时保存原快照，标为 `needs_recheck` 并排除出比较。增加分层缺口与配套文本差异提示。
+- P2–P3：`user_prompts` 支持首次提交前保存及分段回读，`match_offset` 翻查反证。`review_journal` 在生成前原子预留预算；选择池排除漏引反证者，返回逐候选审计和 `selected_checked`，同命令 ID 可恢复。中断和无合格候选由模拟覆盖。
+- P4：`research_prep` 对联网及改名要求显式授权；`read_anchor` 纳入采集检查点。`validate_local.py` 加强主/辅助请求、助手、增量保留和回答检查。`--pilot` 通过；`--dsers-synth` 首次严格验收失败（引号缺编号、2 条未绑定）；`--queued` 首次失败（跳过 idle 且无提醒），已按同一会话的 step/idle 边界修正。
+
+### 以下是早期记录（保留当时的实现和测试口径）
+
+**此前交付检查：** 插件语法通过，Python 27/27、Node 6/6 通过，`ResearchLab/benchmark_local.py` 通过。本机 PowerShell 已用指定模型 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 完成三项真实模型验收：
 - `--dsers-synth`（684.7s，29/29 路由匹配，`context_ms=4.97ms`）：4/4 数值引文全部完成结构化绑定（含 Markdown `table_header`、科学计数法、无量纲 `EF`），但出现 9 次提交拒绝与末轮 `uncommitted`。
 - `--two-papers`（366.5s + 320.6s，24/24 路由匹配，`context_ms=2.69/4.95ms`）：v1 `matched`、v2/v3 保留全部旧证据且 `unbound_no_reason=0`（全部规范记录未绑定原因）；暴露真实双栏 PDF 摘要跨 ≥3 行折行与同句多上下文数字导致 `bound=0`。
 - `--deep`（66.7s + 172.1s，7/7 主请求 + 7/7 `generate` 路由匹配，`context_ms=2.40/3.31ms`）：严格通过，真实触发 3 轮审查与 C1 引文拒绝留痕（`reject_reason`）、`last_checked_id=C2`、`unchecked_candidates=['C3']`、1 次选择选出 `C3`（`verification_passed=False`）。
@@ -59,8 +111,8 @@
 | --- | --- | --- |
 | 增量状态 | `state_delta.merge`、`research_state.validate_full` | 直接复用。扩展随版本存储，在原版全量校验外额外检查；不能直接把扩展快照送给未扩展的上游 State。 |
 | 自主与强制检查点 | `VARIANTS.md`、`research_state.prepare/commit` | 上游校准 token 计量、196608 安全阈值及 300 轮预算。本地按来源、字符和工具结果限流，仅限制下一次可用工具，预算会随新输入或压缩重置。 |
-| 折叠与失败 | `research_state.apply_state/commit` | 上游生成新 marker 并替换可见历史；本地等单独回读后只折叠来源和重复回读，保留原始会话；失败不主动折叠新来源，OpenCode 仍可自行压缩。 |
-| 自检和选择 | `orchestrator._maybe_apply_self_verification`、`candidate_selection.parse_choice`、`README_SELFVERIFY.md` | 普通模式不额外自检。深度模式按上游轮数上限与现有候选选择原则，无工具重答；仅重试一次选择，格式失败退回最近合格候选。复查预算以命令 ID 保存在 SQLite，未移植每轮断点和选择日志重放。 |
+| 折叠与失败 | `research_state.apply_state/commit` | 上游生成新 marker 并替换可见历史；本地不重写已发送历史。OpenCode 负责压缩，插件追加恢复索引并要求实际回读。 |
+| 自检和选择 | `orchestrator._maybe_apply_self_verification`、`candidate_selection.parse_choice`、`README_SELFVERIFY.md` | 普通模式不触发独立复查。深度模式最多 3 次审查、3 次重答、2 次选择，按命令 ID 记录进度与额度；仅允许合格候选，选择失败可退回最近合格重答。未原样移植上游选择日志重放。 |
 
 ### 上一轮 P0 · 本地多页 PDF
 
@@ -102,16 +154,18 @@
 - 纠错验收：本地 Qwen `xhigh` 修正错误转述，位置和草稿格式错误的提交被拒绝，最终版本 1 保留 5 条证据、2 条待查项。首次 `/research-check` 发现标题中的待核说法也加了双引号。随后 `/research` 依次回读当前状态、第 1 版快照和 `O1`，按三条原文重答；紧接着 `/research-check` 返回 `matched`，3 处匹配、0 处未绑定、问题列表为空，版本仍为 1。全程使用虚构材料，未调用搜索。测试会话已归档。
 - 上述基线当时未测试双击启动、交互终端中手动输入命令、真实长会话自动压缩和线上搜索。最新结果见本轮记录和 `ResearchLab/VALIDATION.md`。
 
-## 4. 下一步验收
+## 4. 未完成事项与下一步第一条指令
 
-1. 在本机非沙盒终端使用指定模型 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 运行 `validate_local.py --dsers-synth` 与 `--two-papers`，核对全部主/辅助请求与助手路由、dSERS 表格/科学计数法真实绑定率、`unbound_reason` 使用情况以及真实 `session.context` 耗时（只保留脱敏统计，不对私有论文联网）。
-2. 在本机运行 `validate_local.py --deep` 验证新增的 `last_checked_id`、`unchecked_candidates`、`candidate_audits`、每轮 `reject_reason` 与 `review_journal` 中断恢复；补测实际提前排队消息跳过 idle 后 `researchCarry` 的真实行为。
-3. 在自然长会话观察默认 256k 窗口下多次自动压缩、工具结果裁剪、压缩前未提交来源及 `user_revisions` / `query` / `opposing_only` 的真实恢复效果；扩展至 4–6 篇小规模多论文综合研究验收。未授权全局安装、全局设置改动或批量付费评测。
+1. 读完本文件及 `ResearchLab/VALIDATION.md` 顶部、`ResearchLab/README.md` 后，先在根目录执行 `git status --short --untracked-files=all -- ResearchLab AGENTS.md HANDOFF.md .agents`。接续 [#19](https://github.com/ID-VerNe/opencode-research-harness/issues/19)：核对 `measurements.compare`、`bridge.citation_check`、`validate_local.check_synthesis`，用虚构材料区分条件不详、真实反例及同源副本。确认字段可按同条引文补录后，只用既有三个小样本串行复测 `validate_local.py --three-papers`，比较 `reported_fields`、`opposing_documents`、R1 依据及逐文件引文。避免重跑已完成的双论文。
+2. P2 做虚构长会话、大快照和裁剪重取；观察默认 256k 窗口自然压缩与隔日续研。只读检索成功不足以授权提交。P3 在隔离的虚构项目用 `validate_local.py --deep` 检查新候选排除及 `compare_stats`，区分错误修正和无改进。研究真实 OpenCode 中断后是否能保留同一命令 ID，只有原命令重入才计恢复；不能终止用户进程。
+3. P4 量化恢复轮上下文读取峰值、失败提交与无效阅读，复查普通目录隔离。交付前执行第 3 节三条回归及根目录差异检查，更新验证和交接文档。新增缺陷仅用脱敏信息跟踪，已有 #15–#19。未授权全局安装、批量付费或大规模模型测试。
 
-**下一轮交接提示词：** 请接手 `D:\projects\科研专用harness`，先读 AGENTS、HANDOFF 第 3 节本轮续研开发与第 4 节、ResearchLab/README 和 VALIDATION。当前已完成 P0–P4 代码与离线/模拟测试（Python 27/27、Node 6/6、`benchmark_local.py` 通过），但上一轮沙盒环境阻塞了 `opencode --standalone` 连接本地 `magpie` 路由。请在本机可访问本地模型的环境中，严格使用 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 执行 `validate_local.py --dsers-synth`、`--two-papers` 和 `--deep` 真实模型验收，核对全部主/辅助请求和助手记录，根据真实失败样例迭代修复 P0–P4，只输出脱敏统计，不对私有论文联网，保持旧库和全局配置原样，运行三条交付检查并更新文档。
+**下一轮交接提示词：** 阅读 HANDOFF.md 继续执行。先完整阅读交接、验证与使用记录，按第 4 节从 #19 接续。仅用 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 串行验收；私有材料只向指定本地 research 智能体离线开放，开发会话仅看脱敏统计。保留未提交修改、未跟踪文件、数据库、上游和全局设置。不要提交或推送，完成回归后更新交接。
 
 ## 5. 关键约束与已排雷事项
 
+- 每个场景核对 `providerID=magpie`、`id=group/local-origin-qwen4-35b-a3b`、`variant=xhigh`，涵盖主请求、辅助生成、压缩请求、实际助手及完成压缩记录。路由不符就停止。一次只跑一个模型场景。公开联网验证必须另开专用会话；私有正文、数据库、凭据和模型思维链不得进入开发日志、Issue 或交接。
+- 保存全部原有未提交修改和未跟踪文件，尤其 `.agents/`、`ResearchLab/pdf_typography.py`、`ResearchLab/test_review_process.mjs`。不改上游、全局设置或模型档位，不主动压缩开发会话。自动纠正最多一次，不能放宽引号、精度、单位、版面与同源校验。无法绑定的数字保留 `unbound_reason` 及相应编号待查项。不要把低阈值压缩、重启、模拟丢回复、插件子进程重启混作同一种验收。
 - Windows 上直接导入 `agentic.tools.web_search.documents` 会在 `_scrape_utils.py:19` 报 `ModuleNotFoundError: No module named 'fcntl'`。增量校验模块可独立导入。当前让 OpenCode 负责模型和搜索，无需下载 35B 权重或部署 vLLM。
 - 研究状态按会话以明文保存在 `ResearchLab/.research/<会话 ID>.sqlite3`。删除 OpenCode 会话不会自动删除这些文件。可读 `papers/` 子目录内的 PDF、UTF-8 MD/TXT；扫描件需要 OCR。原文每次最多 6,000 字符，搜索最多取前 12 条、每条 1,500 字符。
 - 曾只显示回读工具，本地 Qwen 回读后仍认为无法读文件。常规轮列明可用工具，达到检查点或等待确认提交时才暂停采集。明确拒绝的提交不消耗旧回读记录，修正后可重试；SQLite 仍会拒绝过期版本。OpenCode 负责压缩。`experimental.step/idle` 升级后须复测。上游参考 `Ichnia/docs/VARIANTS.md` 和 `Ichnia/variants/incremental_state_self_verify/README_SELFVERIFY.md`。

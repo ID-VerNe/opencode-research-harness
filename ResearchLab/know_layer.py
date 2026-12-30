@@ -9,6 +9,7 @@ import re
 import sqlite3
 import sys
 import unicodedata
+import measurements
 
 
 ROOT = Path(__file__).resolve().parent
@@ -17,6 +18,7 @@ KNOW_DIR = ROOT.parent / 'paper-tools' / 'know'
 DOI_RE = re.compile(r'\b10\.\d{4,9}/[-._;()/:A-Z0-9]+', re.I)
 HEADING_RE = re.compile(r'^(#{1,6})\s+(.+)$')
 FORMATS = {'.pdf', '.md', '.txt'}
+INDEX_FORMAT = 2  # Preserve scientific typography, whitespace and PDF layout.
 
 
 def _load_know_modules():
@@ -36,6 +38,7 @@ def _normalize(text):
 
 
 def anchor_id(paragraph):
+    # Compatibility normalization belongs only to the lookup key, never the source text.
     know_anchors, _ = _load_know_modules()
     if know_anchors is not None:
         return know_anchors.anchor_id(paragraph)
@@ -90,6 +93,8 @@ CREATE TABLE IF NOT EXISTS file_index (
   mtime       REAL NOT NULL,
   paper_id    TEXT NOT NULL,
   source_kind TEXT NOT NULL,
+  format_version INTEGER NOT NULL DEFAULT 1,
+  metadata_sha256 TEXT,
   indexed_at  TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
@@ -129,8 +134,21 @@ def connect(db_path=None, *, create=True):
     conn.execute('PRAGMA synchronous=NORMAL')
     if create:
         conn.executescript(EXTRA_SCHEMA)
+        if not _versioned(conn):
+            conn.execute('ALTER TABLE file_index ADD COLUMN format_version INTEGER NOT NULL DEFAULT 1')
+        if not any(r['name'] == 'metadata_sha256' for r in conn.execute('PRAGMA table_info(file_index)')):
+            conn.execute('ALTER TABLE file_index ADD COLUMN metadata_sha256 TEXT')
         conn.commit()
     return conn
+
+
+def _versioned(conn):
+    return any(r['name'] == 'format_version' for r in conn.execute('PRAGMA table_info(file_index)'))
+
+
+def _needs_sync(conn):
+    return not _versioned(conn) or bool(conn.execute(
+        'SELECT 1 FROM file_index WHERE format_version != ? LIMIT 1', (INDEX_FORMAT,)).fetchone())
 
 
 def _safe_walk(base_dir):
@@ -168,8 +186,10 @@ def _load_doi_maps(papers_dir):
             if not isinstance(rec, dict):
                 continue
             stem = rec.get('stem') or rec.get('paper_id') or Path(rec.get('file', '')).stem
-            if stem:
-                mapping[stem] = rec
+            if isinstance(stem, str) and stem:
+                key = (p.parent.relative_to(papers_dir), stem)
+                # A DOI map belongs to one article directory. Conflicting entries are not an identity.
+                mapping[key] = rec if key not in mapping or mapping[key] == rec else {}
     return mapping
 
 
@@ -183,11 +203,9 @@ def _extract_markdown_paragraphs(text):
             continue
         m = HEADING_RE.match(line.strip())
         if m:
-            heading = _normalize(m.group(2))[:160]
+            heading = m.group(2)[:160]
             continue
-        norm = _normalize(line)
-        if norm:
-            out.append((None, heading, norm))
+        out.append((None, heading, line))
     return out
 
 
@@ -197,16 +215,14 @@ def _extract_pdf_paragraphs(pdf_path):
     reader = PdfReader(pdf_path)
     out = []
     for page_idx, page in enumerate(reader.pages, 1):
-        raw = page.extract_text() or ''
-        # Join wrapped lines inside blank-line-separated blocks, or fall back to line chunks.
-        blocks = [b.strip() for b in re.split(r'\n\s*\n', raw) if b.strip()]
+        raw = page.extract_text(extraction_mode='layout') or ''
+        blocks = [b.strip('\r\n') for b in re.split(r'\n[ \t]*\n', raw) if b.strip()]
         if len(blocks) == 1 and len(blocks[0]) > 1200:
-            lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
-            blocks = [' '.join(lines[i:i+6]) for i in range(0, len(lines), 6)]
+            lines = raw.splitlines()
+            blocks = ['\n'.join(lines[i:i+6]) for i in range(0, len(lines), 6)]
         for block in blocks:
-            norm = _normalize(block)
-            if norm:
-                out.append((page_idx, f'p.{page_idx}', norm))
+            if block.strip():
+                out.append((page_idx, f'p.{page_idx}', block))
     return out
 
 
@@ -269,6 +285,7 @@ def sync_papers(papers_dir=None, db_path=None):
 
         seen_rels = {rel for rel, _, _ in targets}
         existing_rows = {r['source_rel']: dict(r) for r in conn.execute('SELECT * FROM file_index').fetchall()}
+        owners = dict(conn.execute('SELECT paper_id,source_rel FROM papers'))
 
         removed = 0
         for old_rel in set(existing_rows) - seen_rels:
@@ -286,7 +303,20 @@ def sync_papers(papers_dir=None, db_path=None):
             except OSError:
                 continue
             prev = existing_rows.get(rel)
-            if prev and prev['sha256'] == digest:
+            source_rel_paper = companion_pdf_map.get(rel, rel)
+            doc = Path(source_rel_paper)
+            folder = doc.parent
+            if folder.name == 'ocr_output' and (folder, doc.stem) not in doi_maps:
+                folder = folder.parent
+            meta = doi_maps.get((folder, doc.stem), {})
+            metadata_sha = hashlib.sha256(json.dumps(meta, sort_keys=True).encode()).hexdigest()
+            paper_id = _paper_id_for(rel, companion_pdf_map)
+            if paper_id in owners and owners[paper_id] != source_rel_paper:
+                paper_id += '_' + hashlib.sha256(source_rel_paper.encode()).hexdigest()[:12]
+            owners[paper_id] = source_rel_paper
+            if (prev and prev['sha256'] == digest and prev['format_version'] == INDEX_FORMAT
+                    and prev['source_kind'] == kind and prev['paper_id'] == paper_id
+                    and prev['metadata_sha256'] == metadata_sha):
                 skipped += 1
                 continue
             try:
@@ -299,8 +329,6 @@ def sync_papers(papers_dir=None, db_path=None):
                 errors.append(dict(file=rel, error=type(exc).__name__))
                 continue
 
-            paper_id = _paper_id_for(rel, companion_pdf_map)
-            meta = doi_maps.get(Path(companion_pdf_map.get(rel, rel)).stem, {})
             first_chunk = ' '.join(t for _, _, t in paras[:12])
             doi_match = DOI_RE.search(first_chunk)
             doi = meta.get('doi') or (doi_match.group(0).rstrip('.,;:)') if doi_match else '')
@@ -309,7 +337,6 @@ def sync_papers(papers_dir=None, db_path=None):
             )
             year = meta.get('year')
             id_status = 'clean' if meta.get('verified') else ('extracted' if doi else 'unresolved')
-            source_rel_paper = companion_pdf_map.get(rel, rel)
 
             with conn:
                 _delete_source(conn, rel)
@@ -317,9 +344,9 @@ def sync_papers(papers_dir=None, db_path=None):
                     'INSERT INTO papers(paper_id,title,authors,year,project,source_rel,ocr_version,doi,identity_status) '
                     'VALUES (?,?,?,?,?,?,?,?,?) '
                     'ON CONFLICT(paper_id) DO UPDATE SET '
-                    'title=excluded.title, year=COALESCE(excluded.year, papers.year), '
-                    'source_rel=excluded.source_rel, doi=CASE WHEN excluded.doi != "" THEN excluded.doi ELSE papers.doi END, '
-                    'identity_status=CASE WHEN papers.identity_status="clean" THEN papers.identity_status ELSE excluded.identity_status END',
+                    'title=excluded.title, year=excluded.year, authors=excluded.authors, source_rel=excluded.source_rel, '
+                    'ocr_version=excluded.ocr_version, doi=excluded.doi, identity_status=excluded.identity_status '
+                    "WHERE papers.project='researchlab'",
                     (paper_id, title[:200], json.dumps(meta.get('authors', []), ensure_ascii=False),
                      year, 'researchlab', source_rel_paper, kind, doi, id_status),
                 )
@@ -333,8 +360,8 @@ def sync_papers(papers_dir=None, db_path=None):
                     conn.execute('INSERT INTO paragraphs_fts(rowid,heading,text) VALUES (?,?,?)', (rid, heading, text_val))
                     conn.execute('INSERT INTO paragraphs_fts_cjk(rowid,heading,text) VALUES (?,?,?)', (rid, heading, text_val))
                 conn.execute(
-                    'INSERT OR REPLACE INTO file_index(source_rel,sha256,mtime,paper_id,source_kind) VALUES (?,?,?,?,?)',
-                    (rel, digest, stat.st_mtime, paper_id, kind),
+                    'INSERT OR REPLACE INTO file_index(source_rel,sha256,mtime,paper_id,source_kind,format_version,metadata_sha256) '
+                    'VALUES (?,?,?,?,?,?,?)', (rel, digest, stat.st_mtime, paper_id, kind, INDEX_FORMAT, metadata_sha),
                 )
             indexed += 1
 
@@ -360,7 +387,8 @@ def validate_kb(db_path=None):
         paras = conn.execute("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='paragraphs'").fetchone()[0]
         para_count = conn.execute('SELECT COUNT(*) FROM paragraphs').fetchone()[0] if paras else 0
         flagged = conn.execute('SELECT COUNT(*) FROM claims WHERE conflicting IS NOT NULL').fetchone()[0]
-        return dict(ready=True, papers=papers, claims=claims, paragraphs=para_count, flagged_claims=flagged)
+        return dict(ready=True, needs_sync=_needs_sync(conn), papers=papers, claims=claims,
+                    paragraphs=para_count, flagged_claims=flagged)
     finally:
         conn.close()
 
@@ -425,7 +453,7 @@ def search_kb(query, limit=10, db_path=None):
 
         # 2. Search full-text paragraphs (populated by zero-LLM sync_papers)
         has_paras = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paragraphs'").fetchone()
-        if has_paras:
+        if has_paras and not _needs_sync(conn):
             para_rows = []
             if fts:
                 for tbl in ('paragraphs_fts', 'paragraphs_fts_cjk'):
@@ -461,7 +489,7 @@ def search_kb(query, limit=10, db_path=None):
                 ))
                 if len(hits) >= limit:
                     break
-        return dict(ready=True, query=query, hits=hits)
+        return dict(ready=True, query=query, hits=hits, needs_sync=_needs_sync(conn))
     finally:
         conn.close()
 
@@ -483,42 +511,36 @@ def read_anchor(cite=None, paper_id=None, anchor=None, context_window=1, db_path
         paper = conn.execute('SELECT * FROM papers WHERE paper_id=?', (paper_id,)).fetchone()
         has_paras = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paragraphs'").fetchone()
         if has_paras:
-            row = conn.execute(
-                'SELECT * FROM paragraphs WHERE paper_id=? AND anchor=? LIMIT 1',
+            if _needs_sync(conn):
+                raise ValueError('旧索引可能改写数字，请先离线 sync。')
+            rows = conn.execute(
+                'SELECT pr.*, f.sha256 FROM paragraphs pr JOIN file_index f USING(source_rel,paper_id) '
+                'WHERE pr.paper_id=? AND pr.anchor=? LIMIT 2',
                 (paper_id, anchor),
-            ).fetchone()
-            if row:
+            ).fetchall()
+            if len(rows) > 1:
+                raise ValueError('锚点对应多个段落，请用 research_paper 按文件和页码回读。')
+            if rows:
+                row = rows[0]
                 lo, hi = max(1, row['seq'] - context_window), row['seq'] + context_window
                 neighbors = conn.execute(
                     'SELECT seq, page, anchor, heading, text FROM paragraphs '
                     'WHERE paper_id=? AND source_rel=? AND seq BETWEEN ? AND ? ORDER BY seq',
                     (paper_id, row['source_rel'], lo, hi),
                 ).fetchall()
-                content = '\n\n'.join(n['text'] for n in neighbors)[:6000]
-                loc = f"{row['source_rel']} p.{row['page']} cite://{paper_id}/{anchor}" if row['page'] else f"{row['source_rel']} cite://{paper_id}/{anchor}"
+                context = [dict(page=n['page'], cite=f"cite://{paper_id}/{n['anchor']}", excerpt=n['text'][:400])
+                           for n in neighbors if n['seq'] != row['seq']]
+                page = f" p.{row['page']} layout" if row['page'] else ''
+                loc = f"{row['source_rel']}{page} para.{row['seq']} cite://{paper_id}/{anchor}"
                 return dict(
                     cite=f'cite://{paper_id}/{anchor}', paper_id=paper_id, anchor=anchor,
                     source_rel=row['source_rel'], page=row['page'], heading=row['heading'],
                     doi=(paper['doi'] if paper else '') or '',
                     identity_status=(paper['identity_status'] if paper else '') or '',
-                    locator=loc, content=content,
+                    locator=loc, content=row['text'][:6000], truncated=len(row['text']) > 6000,
+                    context_only=context, source_sha256=row['sha256'],
                 )
-        # Fallback to claims table if anchor only exists in know claims
-        claim = conn.execute(
-            'SELECT * FROM claims WHERE paper_id=? AND anchor=? LIMIT 1',
-            (paper_id, anchor),
-        ).fetchone()
-        if claim:
-            src = (paper['source_rel'] if paper else paper_id) or paper_id
-            return dict(
-                cite=f'cite://{paper_id}/{anchor}', paper_id=paper_id, anchor=anchor,
-                source_rel=src, page=None, heading=claim['heading_path'],
-                doi=(paper['doi'] if paper else '') or '',
-                identity_status=(paper['identity_status'] if paper else '') or '',
-                locator=f'{src} cite://{paper_id}/{anchor}',
-                content=claim['quote'],
-            )
-        raise ValueError(f'知识库中未找到锚点 cite://{paper_id}/{anchor}。')
+        raise ValueError('未找到对应原文段落。预提取 claim 仅供定位，请先 sync 或用 research_paper 回读。')
     finally:
         conn.close()
 
@@ -564,14 +586,19 @@ def verify_quote(quote, paper_id=None, limit=5, db_path=None):
     """Cross-check a quote/claim against the indexed local corpus using deterministic anchor matching."""
     if not isinstance(quote, str) or len(quote.strip()) < 4 or len(quote) > 500:
         raise ValueError('quote 须为 4–500 字符的非空字符串。')
+    if type(limit) is not int or not 1 <= limit <= 30:
+        raise ValueError('limit 须为 1–30 的整数。')
     conn = connect(db_path, create=False)
     if conn is None:
         return dict(ready=False, status='unindexed', matches=[])
     try:
-        nq = _normalize(quote)
+        nq = ' '.join(quote.split())
         has_paras = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paragraphs'").fetchone()
         if not has_paras:
             return dict(ready=True, status='no_paragraphs', matches=[])
+        if _needs_sync(conn):
+            return dict(ready=False, status='needs_sync', matches=[])
+        exact = measurements.quote_pattern(nq)
         # Candidate retrieval via FTS first, or scoped to paper_id
         if paper_id:
             rows = conn.execute(
@@ -601,11 +628,12 @@ def verify_quote(quote, paper_id=None, limit=5, db_path=None):
         seen = set()
         for r in rows:
             cite = f"cite://{r['paper_id']}/{r['anchor']}"
-            if cite in seen:
+            identity = (cite, r['source_rel'], r['page'], r['text'])
+            if identity in seen:
                 continue
-            seen.add(cite)
-            para = _normalize(r['text'])
-            if nq in para:
+            seen.add(identity)
+            para = ' '.join(r['text'].split())
+            if exact.search(para):
                 ratio = 1.0
                 status = 'matched'
             else:
@@ -618,13 +646,13 @@ def verify_quote(quote, paper_id=None, limit=5, db_path=None):
                             ratio = sub
                         if ratio >= 0.99:
                             break
-                status = 'matched' if ratio >= 0.85 else 'partial' if ratio >= 0.60 else 'unmatched'
+                status = 'partial' if ratio >= 0.60 else 'unmatched'
             scored.append((ratio, dict(
                 status=status, ratio=round(ratio, 3), cite=cite,
                 paper_id=r['paper_id'], source_rel=r['source_rel'],
                 page=r['page'], heading=r['heading'], excerpt=r['text'][:220],
             )))
-        scored.sort(key=lambda x: x[0], reverse=True)
+        scored.sort(key=lambda x: (x[1]['status'] == 'matched', x[0]), reverse=True)
         top = [item for _, item in scored[:limit]]
         overall = top[0]['status'] if top else 'unmatched'
         return dict(ready=True, status=overall, matches=top)

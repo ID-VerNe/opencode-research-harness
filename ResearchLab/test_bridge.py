@@ -25,6 +25,7 @@ class ResearchTests(unittest.TestCase):
         self.enterContext(patch.object(bridge, 'PAPERS', root / 'papers'))
         self.enterContext(patch.object(know_layer, 'ROOT', root))
         self.enterContext(patch.object(know_layer, 'PAPERS', root / 'papers'))
+        self.enterContext(patch.dict(os.environ, KNOW_DB=str(root / '.know' / 'index.sqlite')))
         bridge.PAPERS.mkdir()
 
     def call(self, op, args, session='ses_test'):
@@ -34,11 +35,12 @@ class ResearchTests(unittest.TestCase):
         lab = bridge.ROOT
         log = lab / 'route.jsonl'
         idle = lab / 'audit.jsonl'
-        primary = dict(providerID='magpie', id='group/local-origin-qwen4-35b-a3b', variant='xhigh', kind='primary')
+        primary = dict(providerID='magpie', id='group/local-origin-qwen4-35b-a3b', variant='xhigh', kind='primary', agent='research')
         ok = dict(assistants=1, matching=1)
         event = b'{"type":"step_finish","sessionID":"ses_fixture"}\n'
 
         def simulate(*args, **kwargs):
+            self.assertEqual(kwargs['env']['KNOW_DB'], str(lab / '.know' / 'index.sqlite'))
             with log.open('a', encoding='utf8') as f:
                 for row in requests:
                     f.write(json.dumps(row) + '\n')
@@ -47,7 +49,7 @@ class ResearchTests(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, event, b'')
 
         with patch.object(validate_local.subprocess, 'run', side_effect=simulate), patch('builtins.print'):
-            for requests, reports in [([], [ok]), ([primary], []), ([primary], [dict(assistants=0, matching=0)]),
+            for requests, reports in [([], [ok]), ([primary], []), ([primary], [ok]), ([primary], [dict(assistants=0, matching=0)]),
                                       ([primary], [dict(assistants=1, matching=0), ok]),
                                       ([primary, primary | dict(kind='generate', variant='other')], [ok])]:
                 log.write_text(json.dumps(primary) + '\n')
@@ -55,10 +57,31 @@ class ResearchTests(unittest.TestCase):
                 with self.subTest(requests=requests, reports=reports), self.assertRaises(RuntimeError):
                     validate_local.run(lab, 'offline', 'ses_fixture')
             log.unlink()
-            requests, reports = [primary, primary | dict(kind='generate')], [ok]
+            requests, reports = [primary], [ok]
             self.assertEqual(validate_local.run(lab, 'offline'), 'ses_fixture')
-            review = dict(status='reviewed', checked_version=1, calls=1, selected_id='C0', verification_passed=False)
-            for change in (dict(status='issues'), dict(calls=2), dict(verification_passed=True), {}):
+            for request, completed, matching, expected in [({}, 0, 0, True), ({}, 1, 1, True), ({}, 1, 0, False),
+                                                          ({}, 2, 2, False), ({'variant': 'other'}, 0, 0, False),
+                                                          ({'agent': 'other'}, 1, 1, False)]:
+                log.unlink()
+                requests = [primary, primary | dict(kind='compaction') | request]
+                reports = [ok | dict(completed_compactions=completed, matching_compactions=matching)]
+                if expected:
+                    self.assertEqual(validate_local.run(lab, 'offline'), 'ses_fixture')
+                else:
+                    with self.assertRaises(validate_local.AcceptanceError):
+                        validate_local.run(lab, 'offline')
+            requests, reports = [primary], [ok]
+            requests.append(primary | dict(kind='generate'))
+            log.unlink()
+            with self.assertRaisesRegex(validate_local.AcceptanceError, 'auxiliary'):
+                validate_local.run(lab, 'offline')
+            review = dict(status='reviewed', checked_version=1, calls=1, cumulative_calls=1, selected_id='C0',
+                          verification_passed=False, selected_checked=True, eligible_candidates=['C0'], rationale='ok',
+                          candidates=['C0'], candidate_audits=dict(C0=dict(missing_opposing=[])),
+                          rounds=[dict(checked='C0', verdict='supported')], unchecked_candidates=[])
+            for change in (dict(status='issues'), dict(calls=2), dict(verification_passed=True), dict(selected_checked=False),
+                           dict(eligible_candidates=[]), dict(cumulative_calls=3), {}):
+                log.unlink()
                 output = json.dumps(dict(last_answer_review=review | change))
                 part = dict(tool='research_recall', state=dict(status='completed', output=output))
                 event = json.dumps(dict(type='tool_use', sessionID='ses_fixture', part=part)).encode()
@@ -67,12 +90,134 @@ class ResearchTests(unittest.TestCase):
                         validate_local.run(lab, 'offline', require_review=True)
                 else:
                     self.assertEqual(validate_local.run(lab, 'offline', require_review=True), 'ses_fixture')
+            requests.append(primary | dict(kind='generate'))
+            for lost, used, total in [(0, 2, 2), (1, 1, 1), (1, 2, 2), (1, 1, 2)]:
+                log.unlink()
+                output = json.dumps(dict(last_answer_review=review | dict(lost_calls=lost, calls=used, cumulative_calls=total)))
+                part = dict(tool='research_recall', state=dict(status='completed', output=output))
+                event = json.dumps(dict(type='tool_use', sessionID='ses_fixture', part=part)).encode()
+                if (lost, used, total) == (1, 1, 2):
+                    self.assertEqual(validate_local.run(lab, 'offline', require_review=True, review_loss=True), 'ses_fixture')
+                else:
+                    with self.assertRaisesRegex(validate_local.AcceptanceError, 'review did not complete'):
+                        validate_local.run(lab, 'offline', require_review=True, review_loss=True)
             requests = [primary]
+            log.unlink()
             with self.assertRaisesRegex(validate_local.AcceptanceError, 'review did not complete'):
                 validate_local.run(lab, 'offline', require_review=True)
             reports = [ok | dict(status='issues', version=1, quotes=1, issues=1, unbound=0)]
+            log.unlink()
             with self.assertRaisesRegex(validate_local.AcceptanceError, 'citation checks'):
                 validate_local.run(lab, 'offline', require_stats=True)
+
+            queue = ok | dict(user_turns=2, research_repairs=0, research_carry=1, status='uncommitted',
+                              carry_before_user=True, pending_reads=1)
+            event = b'\n'.join(json.dumps(dict(type='tool_use', sessionID='ses_fixture', part=dict(
+                tool=name, state=dict(status='completed')))).encode()
+                for name in ('research_recall', 'research_paper', 'research_recall'))
+            for reports in ([queue, queue], [queue | dict(carry_before_user=False)], [queue | dict(research_carry=0)],
+                            [queue | dict(pending_reads=0)], [queue | dict(research_repairs=1)]):
+                log.unlink()
+                with self.assertRaisesRegex(validate_local.AcceptanceError, 'queued turn'):
+                    validate_local.run(lab, 'offline', require_queue=True)
+            reports = [queue]
+            log.unlink()
+            self.assertEqual(validate_local.run(lab, 'offline', require_queue=True), 'ses_fixture')
+
+    def test_paper_receipts_classify_calls_without_echoing_source_or_error(self):
+        for data, expected in [(dict(files=['fixture.pdf']), 'directory'), (dict(blocked=True), 'blocked'),
+                               (dict(observation_id='O1'), 'source'), (dict(observation_id='O2', duplicate_of='O1'), 'duplicate'),
+                               (dict(error='请核对 papers/ 内的相对路径。'), 'path_with_root'),
+                               (dict(error='请单独用 file 指定 PDF、MD 或 TXT 文件。'), 'file_argument'),
+                               (dict(error='PDF 共 42 页。'), 'page'), (dict(error='unexpected: fixture.pdf'), 'error')]:
+            self.assertEqual(validate_local.paper_receipt(data, {'file': 'papers/fixture.pdf'}), expected)
+        self.assertEqual(validate_local.paper_receipt({'error': '请核对 papers/ 内的相对路径。'}, {}), 'path')
+
+    def test_fault_fixture_is_synthetic_and_installs_exactly_once(self):
+        plugin = (validate_local.ROOT / '.opencode/plugins/ichnia.js').read_text(encoding='utf8')
+        fixture = validate_local.inject_review_loss(plugin)
+        self.assertEqual(fixture.count('simulated loss after generation'), 1)
+        self.assertEqual(fixture.count('await review.run(call, answer, messages[end])'), 2)
+        self.assertNotIn('droppedReply', plugin)
+        with self.assertRaises(validate_local.AcceptanceError):
+            validate_local.inject_review_loss(plugin + plugin)
+
+    def test_pair_acceptance_preserves_last_pdf_state_and_requires_follow_up(self):
+        a = dict(locator='A.pdf p.1 chars 1-100', quote='Assay 3 mM', measurement=dict(origin='reported'))
+        b = a | dict(locator='B.pdf p.1 chars 1-100')
+        c = dict(id='E3', locator='A/full.md chars 1-100', quote='Assay 10-13 M', unbound_reason='ambiguous')
+        first = dict(evidence=[a, b], next_checks=[])
+        updated = first | dict(evidence=[a, b | dict(claim='revised')])
+        later = dict(evidence=[*updated['evidence'], c], next_checks=['[E3] verify unit'])
+        validate_local.check_pair([first, updated])
+        validate_local.check_pair([first, updated, later], updated)
+        for change in [dict(evidence=[a, b, c]), dict(evidence=[*later['evidence'], c]), dict(next_checks=[]),
+                        dict(next_checks=['[E1] verify unit']), dict(next_checks=['[E3]']),
+                        dict(evidence=[*updated['evidence'], c | dict(quote='No data')]),
+                        dict(evidence=[*updated['evidence'], c | dict(measurement=dict(origin='inferred'))])]:
+            with self.subTest(change=change), self.assertRaises(validate_local.AcceptanceError):
+                validate_local.check_pair([first, updated, later | change], updated)
+        with self.assertRaises(validate_local.AcceptanceError):
+            validate_local.check_pair([first, later], updated)
+
+    def test_answer_links_to_requested_companion_and_last_snapshot(self):
+        state = dict(evidence=[dict(id=f'E{i}', url='', locator=path+' chars 1-20') for i, path in enumerate(
+            ['A.pdf p.1', 'B/full.md', 'A/full.md'], 1)])
+        ok = dict(version=3, direct_ids=['E3'], status='matched', unlinked_quotes=0)
+        with patch('builtins.print'):
+            validate_local.check_file_answer(ok, 3, state, ['A/full.md'])
+            for change in (dict(version=2), dict(direct_ids=['E2']), dict(direct_ids=['E4']), dict(unlinked_quotes=1)):
+                with self.assertRaises(validate_local.AcceptanceError):
+                    validate_local.check_file_answer(ok | change, 3, state, ['A/full.md'])
+
+    def test_statistics_answer_diagnostics_exclude_direct_quote(self):
+        quote = f'“{validate_local.STATS_LINE}”[E1]'
+        self.assertFalse(validate_local.stats_signals(quote)['names_sd'])
+        self.assertEqual(validate_local.stats_signals(quote + '\n误差是标准差，不能称为标准误，无法推断普遍因果。'),
+                         dict(full_quote=True, names_sd=True, mentions_se=True, states_se=False, limits_causation=True))
+        self.assertTrue(validate_local.stats_signals('误差为标准误 [E1]')['states_se'])
+        self.assertFalse(validate_local.stats_signals('误差不是标准误 [E1]')['states_se'])
+        pool = {'C0': quote + '\n误差为标准误，可证明普遍因果。', 'C1': quote + '\n误差为标准差，不能证明普遍因果。',
+                'C2': '误差为标准差，无法推断因果。'}
+        self.assertEqual(validate_local.stats_gaps(pool['C1']), set())
+        self.assertEqual(validate_local.stats_gaps(pool['C2']), {'missing_quote'})
+        self.assertEqual(validate_local.compare_stats(pool, 'C0')['candidates_with_strictly_fewer_gaps'], ['C1'])
+        better = validate_local.compare_stats(pool, 'C1')
+        self.assertEqual(set(better['removed']), {'wrong_se', 'missing_sd_explanation', 'missing_limit', 'overclaim'})
+        self.assertTrue(better['fewer_gaps_than_c0'])
+        self.assertFalse(validate_local.compare_stats(pool, 'C2')['fewer_gaps_than_c0'])
+
+    def test_restart_requires_actual_fixed_version_receipts_and_user_text(self):
+        current = dict(version=2, opposing_only=True)
+        result = dict(snapshot_version=2, current_version=2, matches=[dict(id='E2', opposing=True)])
+        signal = validate_local.recovery_signals
+        self.assertEqual(signal(current, result), 'counterexample')
+        for change in (dict(current_version=1), dict(snapshot_version=1), dict(base_version=2),
+                       dict(matches=[dict(id='E2', opposing=False)]), dict(matches=[])):
+            self.assertIsNone(signal(current, result | change))
+        self.assertEqual(signal(dict(version=1, query='ORBIT-Z'), dict(snapshot_version=1, current_version=2,
+                                matches=[dict(id='E1')])), 'history')
+        self.assertIsNone(signal(dict(prompt_id=2), dict(prompt_id=1, text='LILAC-S')))
+        self.assertEqual(signal(dict(prompt_id=2), dict(prompt_id=2, text='LILAC-S')), 'constraint')
+        self.assertEqual(signal({}, dict(base_version=2, recovery=dict(user_revisions=[dict(version=2, prompt_id=2)]))), 'revision')
+        self.assertIsNone(signal({}, dict(base_version=2, recovery=dict(user_revisions=[dict(version=2, prompt_id=1)]))))
+        for error, tag in [('invalid input: example', 'schema'), ('permission denied', 'permission'),
+                           ('操作取消', 'cancelled'), ('timeout', 'timeout'), ('unknown', 'platform_error')]:
+            self.assertEqual(validate_local.failed_paper_receipt(dict(status='error', error=error)), tag)
+
+    def test_text_files_and_directory_need_no_pdf_dependency(self):
+        with patch.object(bridge, 'children', side_effect=AssertionError('unexpected directory scan')):
+            for args in (dict(file=''), dict(page=1), dict(layout=True), dict(folder='', page=1)):
+                with self.assertRaisesRegex(ValueError, 'file'):
+                    self.call('paper', args)
+        (bridge.PAPERS / 'sample.MD').write_text('Group A signal mean 3.20 ± 0.12 mM (SD) n=24', encoding='utf8')
+        (bridge.PAPERS / 'bad.txt').write_bytes(b'\xff')
+        with patch.dict('sys.modules', {'pypdf': None, 'pypdf.errors': None}):
+            self.assertIn('sample.MD', self.call('paper', {})['files'])
+            obj = self.call('paper', dict(file='sample.MD'))
+            self.assertEqual(obj['field_hints'][0]['measurement']['n'], '24')
+            with self.assertRaisesRegex(ValueError, 'UTF-8'):
+                self.call('paper', dict(file='bad.txt'))
 
     def test_observations(self):
         (bridge.PAPERS / '实验.txt').write_text('证据' * 3100, encoding='utf-8')
@@ -203,7 +348,7 @@ class ResearchTests(unittest.TestCase):
         mixed = check('待核说法：“有 31 人”。原文：“共 30 人。”[E1]')
         self.assertEqual((mixed['status'], mixed['matched_quotes'], mixed['unlinked_quotes']), ('issues', 1, 1))
         for text in ('“共 31 人。”[E1]', '“另有 20 人。”[E1]', '“随访 2 周。”[E1]',
-                     '[E9]', '“共 30 人。” 见段尾 [E1]', '“ ”[E1]', '“共 30 人。[E1]',
+                     '[E9]', '“共 30 人。” 见段尾 [E1]', '“ ”[E1]', '“”[E1]', '""[E1]', '“共 30 人。[E1]',
                      '合并编号 [E1,E2] 和 [E1]', '"31 人。"[E1]', '"30 人。[E1]',
                      '[E1]：“组内共 30 人。”', '“组内共 30 人。”\n[E1]：以下另起一条'):
             with self.subTest(text=text):
@@ -213,6 +358,21 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(check('纯文字，无编号。')['status'], 'no_citations')
         self.assertEqual(check('[E1]')['matched_quotes'], 0)
         self.assertEqual(self.call('recall', {})['base_version'], 1)
+
+    def test_quote_feedback_locates_unlinked_closing_marks_without_echoing_text(self):
+        self.seed()
+        text = '“组内共 30 人。”[E1]\r\n\r\n待核“跨行\n说法”\n[E1]。"未核术语"，"另一处"。'
+        report = self.call('audit', dict(version=1, text=text))
+        self.assertEqual((report['status'], report['quoted_ids'], report['unlinked_quotes']), ('issues', ['E1'], 3))
+        issue = report['issues'][0]
+        for where in ('第 4 行（全文第 2 处）', '第 5 行（全文第 3 处）', '第 5 行（全文第 4 处）'):
+            self.assertIn(where, issue)
+        for fragment in ('组内共', '跨行', '未核术语', '另一处'):
+            self.assertNotIn(fragment, issue)
+        many = self.call('audit', dict(version=1, text='“待核”\n' * 40 + '“组内共 30 人。”[E1]'))
+        self.assertEqual(many['unlinked_quotes'], 40)
+        self.assertEqual(many['issues'][0].count('全文第'), 4)
+        self.assertEqual(many['matched_quotes'], 1)
 
     def test_historical_audit_and_recall(self):
         evidence = self.seed()
@@ -318,6 +478,27 @@ class ResearchTests(unittest.TestCase):
             self.assertEqual(bridge.select_review(raw, pool)['verdict'], 'unparseable')
         self.assertEqual(self.call('recall', {})['base_version'], 2)
 
+    def test_review_budget_reservation_is_atomic_and_version_scoped(self):
+        self.seed()
+        request = dict(version=1, text='人数 [E1]', question='多少人？', request_id='deep', deep=True)
+        packet = self.call('review', request)
+        self.assertEqual(self.call('review', request)['journal']['calls'], 0)
+        with self.assertRaisesRegex(ValueError, '预算'):
+            self.call('review', request | dict(text='另一个答案 [E1]'))
+        state = dict(candidates=packet['candidates'], done=False)
+        save = dict(request_id='deep', version=1, state=state, reserve=True)
+        for calls in range(8):
+            self.assertEqual(self.call('review_checkpoint', save | dict(expected_calls=calls))['calls'], calls + 1)
+            with self.assertRaisesRegex(ValueError, '进度'):
+                self.call('review_checkpoint', save | dict(expected_calls=calls))
+        with self.assertRaisesRegex(ValueError, '预算'):
+            self.call('review_checkpoint', save | dict(expected_calls=8))
+        with self.assertRaisesRegex(ValueError, '版本'):
+            self.call('review_checkpoint', save | dict(version=2, expected_calls=8))
+        self.assertEqual(self.call('review', request)['journal']['calls'], 8)
+        with self.assertRaisesRegex(ValueError, '预算'):
+            self.call('review', request | dict(text='不同回答 [E1]'))
+
     def sample(self, text, measurement, kind='observed'):
         (bridge.PAPERS / 'data.txt').write_text(text, encoding='utf8')
         src = self.call('paper', dict(file='data.txt'))
@@ -403,6 +584,61 @@ class ResearchTests(unittest.TestCase):
         self.call('commit', dict(base_version=1, patch=dict(evidence=dict(update=delta['patch']['evidence']['add']))))
         self.assertEqual(self.call('audit', dict(version=2, text='[E1]'))['review_flags'], [])
 
+    def test_error_type_reversal_in_paraphrase_is_separate_from_quote_matching(self):
+        line = validate_local.STATS_LINE
+        m = dict(condition='Group A', metric='signal', statistic='mean', value='3.20', unit='mM',
+                 error='0.12', error_type='SD', n='24', origin='reported')
+        self.call('commit', self.sample(line, m))
+        for claim in ('误差为标准误', '误差是SE', '± 0.12 表示 SEM', 'The error is standard error'):
+            answer = f'“{line}”[E1]\n{claim} [E1]'
+            report = self.call('audit', dict(version=1, text=answer))
+            self.assertEqual(report['status'], 'matched')
+            self.assertEqual(report['interpretation']['error_type_conflicts'], ['E1'])
+            self.assertEqual(report['interpretation']['condition_not_named'], [])
+        for claim in ('误差不是标准误', '误差为标准差，不能说误差是标准误', '误差是否为标准误？',
+                      '若误差是标准误', '误差是标准误？', '误差是 SD', '误差为标准差', '误差为 SEM [E2]'):
+            self.assertEqual(self.call('audit', dict(version=1, text=claim+' [E1]'))['interpretation']['error_type_conflicts'], [])
+        x = self.call('audit', dict(version=1, text='适用于所有对象 [E1]'))['interpretation']
+        self.assertEqual(x['strong_claim_lines'], [1])
+        self.assertEqual(x['condition_not_named'], ['E1'])
+        m['error_type'] = 'SE'
+        row = self.sample(line.replace('(SD)', '(SE)'), m)['patch']['evidence']['add']
+        self.call('commit', dict(base_version=1, patch=dict(evidence=dict(update=row))))
+        packet = self.call('review', dict(version=2, text='误差为标准差 [E1]', question='误差定义？', request_id='r', deep=True))
+        self.assertEqual(packet['interpretation']['error_type_conflicts'], ['E1'])
+
+    def test_compound_unit_and_approximation_must_survive_binding(self):
+        m = dict(condition='Serum', metric='LOD', value='2.0', unit='ng', origin='reported')
+        for text, quote in [('Serum LOD 2.0 ng / mL', 'Serum LOD 2.0 ng'),
+                            ('Serum LOD 2.0 ng L⁻¹', 'Serum LOD 2.0 ng'),
+                            ('Serum LOD 2.0 ng / mL', None), ('Serum LOD ∼2.0 ng', None),
+                            ('Serum LOD ≈ 2.0 ng', None), ('≈ 2.0 ng LOD in Serum', '2.0 ng LOD in Serum')]:
+            data = self.sample(text, m)
+            if quote:
+                data['patch']['evidence']['add'][0]['quote'] = quote
+            with self.subTest(text=text, quote=quote), self.assertRaises(ValueError):
+                self.call('commit', data)
+        self.call('commit', self.sample('Serum LOD ≈ 2.0 ng / mL', m | dict(unit='ng / mL', comparator='≈')))
+        self.assertEqual(self.call('recall', {})['comparison']['bound'], 1)
+
+    def test_unbound_follow_up_is_specific_and_cannot_be_silently_removed(self):
+        data = self.sample('Serum LOD 10-13 M', {})
+        e = data['patch']['evidence']['add'][0]
+        del e['measurement']
+        e['unbound_reason'] = '可能丢失上标'
+        for task in ('[E2] 核对上标', '[E1]', '核对另一论文'):
+            data['patch']['next_checks'] = dict(add=[task])
+            with self.assertRaisesRegex(ValueError, 'next_checks'):
+                self.call('commit', data)
+        data['patch']['next_checks'] = dict(add=['[E1] 核对上标'])
+        self.call('commit', data)
+        with self.assertRaisesRegex(ValueError, 'next_checks'):
+            self.call('commit', dict(base_version=1, patch=dict(next_checks=dict(remove=['[E1] 核对上标']))))
+        with self.assertRaisesRegex(ValueError, 'unbound_reason'):
+            changed = {k: v for k, v in e.items() if k != 'unbound_reason'}
+            self.call('commit', dict(base_version=1, patch=dict(evidence=dict(update=[changed]))))
+        self.assertEqual(self.call('recall', {})['base_version'], 1)
+
     def test_layout_and_companion_disagreement(self):
         writer = PdfWriter()
         self.add_text_page(writer, b'Group A LOD 4 nM')
@@ -449,6 +685,12 @@ class ResearchTests(unittest.TestCase):
             id='R1', status='unresolved', condition='表头对应', evidence=['E1'])])))
         with self.assertRaisesRegex(ValueError, '跨栏'):
             self.call('commit', delta)
+        for other in [self.call('paper', dict(file='columns.pdf')),
+                      self.indexed_observation('Group A LOD')]:
+            ev.update(locator=other['locator'], observation_id=other['observation_id'])
+            with self.assertRaisesRegex(ValueError, '跨栏'):
+                self.call('commit', delta)
+        ev.update(locator=src['locator'], observation_id=src['observation_id'])
         ev.pop('measurement')
         self.call('commit', delta)
         report = self.call('audit', dict(version=1, text='p.1 [E1]'))
@@ -575,6 +817,32 @@ class ResearchTests(unittest.TestCase):
         self.call('paper', dict(file='trial.md'))
         self.assertEqual(self.call('resume', {})['tracked_from'], 3)
 
+    def test_precommit_prompt_log_round_trip_after_restart(self):
+        original = '不联网。' + '长约束📄' * 3000 + '只读甲。'
+        for i in range(1, 9):
+            prompt = dict(id=f'msg_{i}', text=original if i == 1 else '修订' * 400 + str(i))
+            for _ in range(2):
+                bridge.handle(dict(session='ses_test', op='recall', args={}, prompt=prompt))
+        info = self.call('resume', {})
+        self.assertEqual((info['first_prompt_id'], info['latest_prompt_id'], info['version']), (1, 8, 0))
+        self.assertEqual(info['first_prompt_chars'], len(original))
+        self.assertLess(len(json.dumps(info, ensure_ascii=False)), 2500)
+        start, chunks = 0, []
+        while start is not None:
+            part = self.call('recall', dict(prompt_id=1, offset=start, length=1300))
+            self.assertNotIn('base_version', part)
+            chunks.append(part['text'])
+            start = part['next_offset']
+        self.assertEqual(''.join(chunks), original)
+        self.assertTrue(self.call('recall', dict(prompt_id=8))['text'].endswith('8'))
+        for bad in (dict(prompt_id=0), dict(prompt_id=1, version=1), dict(prompt_id=1, observation_id='O1')):
+            with self.assertRaises(ValueError):
+                self.call('recall', bad)
+        with self.assertRaises(ValueError):
+            self.call('recall', dict(prompt_id=1), 'ses_elsewhere')
+        self.seed()
+        self.assertTrue(self.call('resume', {})['original_question'].startswith('不联网。'))
+
     def test_dsers_scientific_notation_ranges_comparators_and_dimensionless(self):
         # 1. Scientific notation with Unicode superscripts + analyte/matrix/method/replicate_type
         text = 'The dSERS assay for miRNA-21 in 10% human serum achieved an LOD of 1.2 × 10⁻¹³ M (n=5, independent replicates).'
@@ -618,7 +886,7 @@ class ResearchTests(unittest.TestCase):
             self.sample(text, inf_m, kind='inference')['patch']['evidence']['add'][0] | dict(id='E5')]))))
         (bridge.PAPERS / 'fig.txt').write_text('Fig. 3 shows signal at 100 pM without unit table.', encoding='utf8')
         fsrc = self.call('paper', dict(file='fig.txt'))
-        self.call('commit', dict(base_version=5, patch=dict(evidence=dict(add=[
+        self.call('commit', dict(base_version=5, patch=dict(next_checks=dict(add=['[E6] 核对图注单位']), evidence=dict(add=[
             dict(id='E6', observation_id=fsrc['observation_id'], claim='图注未给具体检出限', kind='observed',
                  quote=fsrc['content'], url='', locator=fsrc['locator'], unbound_reason='仅图注提及浓度，无对应检测限数值')]))))
         # Mutually exclusive check
@@ -747,6 +1015,74 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(v2['comparison']['primary_study_documents'], 3)
         self.assertEqual(v2['state']['candidates'][0]['status'], 'rejected')
 
+    def test_four_study_acceptance_requires_revision_and_correct_roles(self):
+        rows = []
+        for idx, name in enumerate(validate_local.SERIES, 1):
+            if idx == 4:
+                self.assertFalse((bridge.PAPERS / name).exists())
+            validate_local.add_study(bridge.ROOT, name)
+            src = self.call('paper', dict(file=name))
+            rows.append(dict(id=f'E{idx}', kind='observed', observation_id=src['observation_id'], url='',
+                             claim='虚构数据', locator=src['locator'], **src['field_hints'][0],
+                             study_role='review_citation' if idx == 3 else 'primary_study'))
+            if idx == 3:
+                req = dict(id='R1', condition='所有血清结果都低于阈值', status='unresolved', evidence=['E1'])
+                self.call('commit', dict(base_version=0, patch=dict(evidence=dict(add=rows),
+                                         requirements=dict(add=[req]), next_checks=dict(add=['核查基质']))))
+                examples = self.call('recall', {})['citation_examples']
+                audit = self.call('audit', dict(version=1, text='\n'.join(examples + examples[:1])))
+                self.assertEqual((audit['matched_quotes'], audit['quoted_ids']), (4, ['E1', 'E2', 'E3']))
+                self.assertEqual(audit['comparison']['matching_reports'], [['E1', 'E3']])
+                self.assertTrue(any('原始样本' in flag for flag in audit['review_flags']))
+                self.assertNotIn('citation_examples', self.call('recall', dict(version=1)))
+                with patch('builtins.print'):
+                    first = validate_local.report(bridge.ROOT, 'ses_test', scenario='series')
+        self.call('commit', dict(base_version=1, patch=dict(evidence=dict(add=[rows[-1]]),
+                  requirements=dict(update=[req | dict(status='contradicted', evidence=['E4'])]),
+                  conflicts=dict(add=['E4 反对全称假设']))))
+        with patch('builtins.print'):
+            last = validate_local.report(bridge.ROOT, 'ses_test', scenario='series', previous=first)
+        for change in (dict(requirements=[req]), dict(conflicts=[]), dict(evidence=rows[1:]),
+                       dict(evidence=[rows[0], rows[1], rows[2] | dict(study_role='primary_study'), rows[3]])):
+            altered = last | change
+            with self.subTest(change=change), self.assertRaises(validate_local.AcceptanceError):
+                validate_local.check_series(bridge.measurements.compare(altered), altered, first)
+
+    def test_staged_synthesis_does_not_presume_a_counterexample_or_a_method(self):
+        def entry(i, path):
+            return dict(id=f'E{i}', observation_id=f'O{i}', locator=path+' chars 1-100', url='',
+                        quote='Serum LOD 2.0 nM', study_role='unspecified',
+                        measurement=dict(condition='Serum', metric='LOD', unit='nM', value='2.0', origin='reported'))
+        a, b, c, md = [entry(i, path) for i, path in enumerate(('A.pdf p.1', 'B.pdf p.1', 'C.pdf p.1', 'A/full.md'), 1)]
+        req = dict(id='R1', condition='comparable?', status='unresolved', evidence=['E1', 'E2'])
+        first = dict(evidence=[a, b], requirements=[req], candidates=[], next_checks=['[E1] 核查对照'], investigated=[])
+        second = first | dict(evidence=[a, b, c, md], requirements=[req | dict(evidence=['E1', 'E2', 'E3'])],
+                              investigated=[dict(outcome='[E3] 方法缺失，仍未决')])
+        report = dict(cited_ids=['E1', 'E2', 'E3', 'E4'], has_gap=True, has_repeat=True,
+                      has_matrix=True, has_caution=True, missing_opposing=0)
+        validate_local.check_synthesis_answer(report, second)
+        for change in [dict(cited_ids=['E1', 'E2', 'E4']), dict(missing_opposing=1), dict(has_gap=False)]:
+            with self.assertRaises(validate_local.AcceptanceError):
+                validate_local.check_synthesis_answer(report | change, second)
+        with patch('builtins.print'):
+            validate_local.check_synthesis([first], bridge.measurements.compare(first))
+            view = bridge.measurements.compare(second)
+            validate_local.check_synthesis([first, second], view, first)
+            for row in view['matrix']:
+                self.assertIn('method', row['not_recorded'])
+                self.assertIn('concentration', row['not_recorded'])
+                self.assertNotIn('matrix', row)
+            for change in (dict(investigated=[]), dict(investigated=[dict(outcome='[E1] 旧数据')]),
+                           dict(requirements=[req]), dict(next_checks=['unlinked']),
+                           dict(evidence=[a, b, md, md]), dict(evidence=[a, b, c | dict(study_role=''), md]),
+                           dict(evidence=[a, b | dict(claim='altered'), c, md])):
+                altered = second | change
+                with self.subTest(change=change), self.assertRaises(validate_local.AcceptanceError):
+                    validate_local.check_synthesis([first, altered], bridge.measurements.compare(altered), first)
+            view['matrix'][0]['observation_id'] = 'O3'
+            with self.assertRaises(validate_local.AcceptanceError):
+                validate_local.check_synthesis([first, second], view, first)
+
     def test_topic_revisions_and_evidence_query_filter(self):
         self.seed()
         # Simulate user revision on v2 commit
@@ -771,6 +1107,143 @@ class ResearchTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.call('recall', dict(query='20 人'))  # requires fixed version
 
+    def test_comparison_counts_all_reports_and_groups_opposing_copies(self):
+        m = dict(condition='Serum', metric='LOD', value='2.0', unit='nM', origin='reported')
+        rows = [dict(id=f'E{i}', locator=f'{i}.pdf p.1 chars 1-60', url='', quote='LOD 2.0 nM in Serum',
+                     measurement=m) for i in range(1, 42)]
+        rows[-1]['measurement'] = m | dict(matrix='Serum')
+        rows.append(rows[-1] | dict(id='E42', locator='41/full.md chars 1-80', study_role='duplicate_report'))
+        rows.append(rows[-1] | dict(id='E43', measurement=m | dict(origin='inferred', method='guess')))
+        view = bridge.measurements.compare(dict(evidence=rows, requirements=[dict(status='contradicted', evidence=['E1','E41','E42'])]))
+        self.assertTrue(view['matrix_truncated'])
+        self.assertEqual(view['opposing_records'], 3)
+        self.assertEqual(view['opposing_documents'], 2)
+        self.assertEqual(view['reported_field_counts']['matrix'], 2)
+        self.assertEqual(view['reported_field_counts']['method'], 0)
+
+    def test_revision_pointers_after_compaction_and_shared_long_prefixes(self):
+        questions = ['原问题', 'a'*1600+'甲', 'a'*1600+'乙', '原问题']
+        def capture(n):
+            bridge.handle(dict(op='capture_prompt', args={}, session='ses_test', prompt=dict(id=f'u{n}', text=questions[n-1])))
+        def commit(v, pid):
+            delta = dict(next_checks=dict(add=[str(v)])) if v else dict(requirements=dict(add=[dict(
+                id='R1', condition='原问题', evidence=[], status='unresolved')]))
+            return bridge.handle(dict(op='commit', session='ses_test', question=dict(prompt_id=pid),
+                                      args=dict(base_version=v, patch=delta)))
+        capture(1)
+        capture(2)  # a new constraint arrived before v1
+        commit(0, 2)
+        commit(1, 2)
+        capture(3)
+        with self.assertRaisesRegex(ValueError, '用户问题'):
+            commit(2, 2)
+        self.assertEqual(self.call('recall', {})['base_version'], 2)
+        commit(2, 3)
+        capture(4)
+        commit(3, 4)
+        info = self.call('resume', {})
+        self.assertEqual(info['original_question'], questions[0])
+        self.assertEqual([(r['version'], r['prompt_id']) for r in info['user_revisions']], [(1, 2), (3, 3), (4, 4)])
+        for pid in [2, 3]:
+            self.assertEqual(self.call('recall', dict(prompt_id=pid, offset=1600))['text'], questions[pid-1][-1])
+
+    def test_first_captured_prompt_on_upgrade_is_a_revision(self):
+        def save(v, text, prompt=None):
+            change = dict(next_checks=dict(add=['核对修订'])) if v else dict(requirements=dict(add=[dict(
+                id='R1', condition='旧问题', evidence=[], status='unresolved')]))
+            return bridge.handle(dict(op='commit', session='ses_test', question=text, prompt=prompt,
+                                      args=dict(base_version=v, patch=change)))
+        save(0, '旧问题')
+        save(1, '新范围', dict(id='u2', text='新范围'))
+        info = self.call('resume', {})
+        self.assertEqual(info['original_question'], '旧问题')
+        self.assertEqual(info['user_revisions'], [dict(version=2, text='新范围', prompt_id=1)])
+
+    def test_wider_snapshot_pages_are_lossless_and_bounded(self):
+        state = dict(next_checks=['z😀' * 99990], evidence=[], blockers=[], candidates=[],
+                     requirements=[], answer_status='not_ready', conflicts=[])
+        index = bridge.state_view(state, {})
+        self.assertEqual(index['parts'], 21)
+        parts = [bridge.state_view(state, dict(part=i, part_size=16000)) for i in range(1, 14)]
+        self.assertEqual(json.loads(''.join(p['state_json'] for p in parts)), state)
+        with self.assertRaises(ValueError):
+            bridge.state_view(state, dict(part=1, part_size=16001))
+
+    def test_companion_disagreement_survives_third_study_and_missing_methods(self):
+        def entry(index, locator, value, **extra):
+            return dict(id=f'E{index}', quote='test', locator=locator, url='', study_role='primary_study',
+                        measurement=dict(condition='A', metric='LOD', unit='nM', value=value,
+                                         origin='reported', **extra))
+        rows = [entry(1, 'a.pdf p.1 chars 1-50', '2', method='M1'),
+                entry(2, 'a/full.md para.1 cite://a/pdeadbeef', '3', method='M1'),
+                entry(3, 'b.pdf p.2 layout para.4 cite://b/p00000000', '5', method='M2'),
+                entry(4, 'c.md chars 1-30', '6')]
+        comparison = bridge.measurements.compare(dict(evidence=rows))
+        self.assertEqual(comparison['primary_study_documents'], 3)
+        self.assertEqual(comparison['companion_disagreements'], [['E1', 'E2']])
+        self.assertEqual(comparison['possible_disagreements'], [['E1', 'E2']])
+        self.assertEqual(comparison['comparison_gaps'][0]['fields'], ['method'])
+        self.assertEqual(comparison['matrix_total'], 4)
+
+    def test_companion_power_notation_is_distinct_from_numeric_disagreement(self):
+        def compare(a, b, **changed):
+            m = dict(condition='Sensor A', metric='LOD', unit='M', origin='reported')
+            evidence = [dict(id='E1', locator='a.pdf p.1 chars 1-80', url='', quote='sample', measurement=m | dict(value=a)),
+                        dict(id='E2', locator='a/full.md chars 1-80', url='', quote='sample', measurement=m | dict(value=b) | changed)]
+            view = bridge.measurements.compare(dict(evidence=evidence))
+            self.assertEqual([row['value'] for row in view['matrix']], [a, b])
+            return view
+        for a, b in [('10⁻¹⁷', r'\( 10 ^ { - 17 } \)'), ('2.60 × 10⁻⁹', r'$2.60 \times 10^{-9}$')]:
+            view = compare(a, b)
+            self.assertEqual(view['companion_disagreements'], [])
+            self.assertEqual(view['possible_disagreements'], [])
+            self.assertEqual(view['companion_notation_differences'], [['E1', 'E2']])
+            self.assertEqual(view['matching_reports'], [])
+        for b, changed in [('2.6e-9', {}), ('2.60e-8', {}), ('2.60e-9', dict(unit='mM')),
+                           ('2.60e-9', dict(comparator='<')), ('2.60e-9', dict(method='M2'))]:
+            self.assertEqual(compare('2.60 × 10⁻⁹', b, **changed)['companion_disagreements'], [['E1', 'E2']])
+
+    def test_matching_reports_require_distinct_documents_and_precise_reported_values(self):
+        m = dict(condition='A', metric='LOD', unit='nM', origin='reported', value='2.60', matrix='serum')
+        changes = [{}, {}, {'value': '2.6'}, {'origin': 'inferred'}, {'matrix': 'buffer'},
+                   {'unit': 'M'}, {'method': 'M2'}, {'comparator': '<'}, {'value': '2.60e0'}]
+        rows = [dict(id=f'E{i}', locator=f'{i}.md chars 1-70', url='', quote='sample', measurement=m | diff)
+                for i, diff in enumerate(changes, 1)]
+        view = bridge.measurements.compare(dict(evidence=rows))
+        self.assertEqual(view['matching_reports'], [['E1', 'E2', 'E9']])
+        self.assertEqual(view['matrix_total'], len(rows))
+
+    def test_all_opposing_search_results_remain_accessible(self):
+        rows = [dict(id=f'E{i}', quote='control') for i in range(1, 33)]
+        state = dict(evidence=rows, requirements=[], candidates=[dict(contradicts=[e['id'] for e in rows])])
+        matches, start = [], 0
+        while start is not None:
+            result = bridge.state_view(state, dict(opposing_only=True, match_offset=start))
+            self.assertNotIn('base_version', result)
+            matches.extend(e['id'] for e in result['matches'])
+            start = result['next_match_offset']
+        self.assertEqual(matches, [e['id'] for e in rows])
+
+    def test_same_stem_in_two_folders_keeps_distinct_origins(self):
+        for folder in ('one', 'two'):
+            directory = bridge.PAPERS / folder
+            directory.mkdir()
+            (directory / 'trial.md').write_text('Shared sentence', encoding='utf8')
+            (directory / 'doi_map.json').write_text(json.dumps([dict(stem='trial', doi='10.1000/' + folder,
+                                                                      verified=True)]), encoding='utf8')
+        self.call('know', dict(action='sync'))
+        hits = self.call('know', dict(action='search', query='Shared'))['hits']
+        self.assertEqual(len({h['paper_id'] for h in hits}), 2)
+        for hit in hits:
+            obs = self.call('know', dict(action='read_anchor', cite=hit['cite']))
+            self.assertEqual(hit['source_rel'], obs['source_rel'])
+            self.assertEqual(obs['doi'], '10.1000/' + hit['source_rel'].split('/')[0])
+        self.assertEqual(self.call('know', dict(action='sync'))['skipped'], 2)
+        (bridge.PAPERS / 'one' / 'doi_map.json').unlink()
+        self.assertEqual(self.call('know', dict(action='sync'))['indexed'], 1)
+        hits = self.call('know', dict(action='search', query='Shared'))['hits']
+        self.assertEqual({h['source_rel']: h['doi'] for h in hits}, {'one/trial.md': '', 'two/trial.md': '10.1000/two'})
+
     def test_duplicate_paper_read_hint_and_wal_mode(self):
         (bridge.PAPERS / 'dup.md').write_text('dSERS duplicate check.', encoding='utf8')
         first = self.call('paper', dict(file='dup.md'))
@@ -778,6 +1251,12 @@ class ResearchTests(unittest.TestCase):
         second = self.call('paper', dict(file='dup.md'))
         self.assertEqual(second['duplicate_of'], first['observation_id'])
         self.assertIn('duplicate_hint', second)
+        (bridge.PAPERS / 'dup.md').write_text('dSERS duplicate chEck.', encoding='utf8')
+        changed = self.call('paper', dict(file='dup.md'))
+        self.assertEqual(changed['locator'], first['locator'])
+        self.assertNotIn('duplicate_of', changed)
+        self.assertEqual(self.call('recall', dict(observation_id='O1'))['content'], first['content'])
+        self.assertEqual(self.call('paper', dict(file='dup.md'))['duplicate_of'], changed['observation_id'])
 
     def test_four_line_prose_wrap_and_cross_discipline_strata(self):
         # Issue #5: 3-4 line wrapped two-column abstract prose with Fig./year citation numbers & setting
@@ -821,7 +1300,7 @@ class ResearchTests(unittest.TestCase):
     def test_pypdf_and_latex_scientific_notation_variants(self):
         cases = [
             ('E1', 'Sensor A achieved LOD of 1.2 × 10-13 M in PBS', '1.2 × 10-13', 'M'),
-            ('E2', 'Sensor B achieved LOD of 10−15 M in water', '10−15', 'M'),
+            ('E2', 'Sensor B achieved LOD of 1 × 10−15 M in water', '1 × 10−15', 'M'),
             ('E3', r'Sensor C achieved LOD of $2.5 \times 10^{-14}$ M in serum', r'$2.5 \times 10^{-14}$', 'M'),
             ('E4', 'Sensor D achieved LOD of 3.0 × 10<sup>-12</sup> M in urine', '3.0 × 10<sup>-12</sup>', 'M'),
         ]
@@ -838,6 +1317,343 @@ class ResearchTests(unittest.TestCase):
         req = dict(id='R1', condition='科学计数法解析', status='supported', evidence=['E1', 'E2', 'E3', 'E4'])
         self.call('commit', dict(base_version=0, patch=dict(requirements=dict(add=[req]), evidence=dict(add=ev_list))))
         self.assertEqual(self.call('recall', {})['comparison']['bound'], 4)
+
+    def indexed_observation(self, query):
+        self.call('know', dict(action='sync'))
+        cite = self.call('know', dict(action='search', query=query))['hits'][0]['cite']
+        return self.call('know', dict(action='read_anchor', cite=cite))
+
+    def test_ambiguous_exponents_units_and_range_precision(self):
+        m = dict(condition='Group A', metric='LOD', origin='reported', unit='mM', value='3')
+        for text, change in [('3 mM', dict(setting='mM', unit='dimensionless')),
+                             ('10-13 mM', dict(value='10-13')), ('10−15 mM', dict(value='10−15')),
+                             ('3–5 mM', dict(value='999', range_low='3', range_high='5')),
+                             ('3–5 mM', dict(value='3.0–5', range_low='3', range_high='5')),
+                             ('3 mM    4 mM', dict(control='4 mM')),
+                             ('10^{−15 mM', dict(value='10^{−15'))]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                self.call('commit', self.sample('Group A LOD ' + text, m | change))
+        for s in ['10⁷', '10^7', '10<sup>7</sup>', '10 × 10⁷']:
+            self.assertFalse(bridge.contains_quote('EF ' + s, 'EF 10'))
+        delta = self.sample('Group A LOD 3 mM', m | dict(unit='dimensionless'))
+        delta['patch']['evidence']['add'][0]['quote'] = 'Group A LOD 3'
+        with self.assertRaises(ValueError):
+            self.call('commit', delta)
+        self.call('commit', self.sample('Group A LOD 10-13 mM', m | dict(value='10-13', range_low='10', range_high='13')))
+
+    def test_table_rejects_swapped_fields_units_and_second_header(self):
+        header = '| Analyte | Matrix | LOD (mM) | AUC |'
+        sep = '| --- | --- | --- | --- |'
+        row = '| Group A | PBS | 3 | 0.98 |'
+        m = dict(origin='reported', condition='Group A', analyte='Group A', matrix='PBS',
+                 metric='LOD', value='3', unit='mM', table_header=header)
+        for extra, change in [([], dict(analyte='PBS', matrix='Group A')), ([], dict(unit='dimensionless')),
+                              ([], dict(statistic='AUC')), ([], dict(condition='3')),
+                              ([header.replace('mM', 'nM'), sep], {}), ([row], {}), (['| bad |'], {})]:
+            src = dict(kind='paper', locator='test.md chars 1-200', content='\n'.join([header, sep, *extra, row]))
+            with self.subTest(extra=extra, change=change), self.assertRaises(ValueError):
+                bridge.measurements.validate(dict(kind='observed', quote=row, measurement=m | change), src)
+        for value in ('3 nM', '3 mg/mL', '3 %'):
+            wrong_unit = row.replace(' 3 ', f' {value} ')
+            src = dict(kind='paper', locator='test.md chars 1-200', content='\n'.join([header, sep, wrong_unit]))
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                bridge.measurements.validate(dict(kind='observed', quote=wrong_unit, measurement=m), src)
+
+    def test_scientific_quote_and_contiguous_columns(self):
+        for marker in ('x', '*', '·', '×', '✕', '⋅', r'\times'):
+            full = f'LOD 1.2 {marker} 10^-8 M'
+            with self.subTest(marker=marker):
+                self.assertFalse(bridge.contains_quote(full, 'LOD 1.2'))
+                self.assertFalse(bridge.contains_quote(full, '10^-8 M'))
+                self.assertTrue(bridge.contains_quote(full, full[4:]))
+        for number in ('10-13', '10−13', '10^-13', '10⁻¹³'):
+            self.assertFalse(bridge.contains_quote('LOD ' + number + ' M', 'LOD 10'))
+        for source, fragment in [('1.2 × 10^-8 M', '-8 M'), ('3.2e-6 M', '-6 M'), ('10⁻⁸ M', '⁻⁸ M'),
+                                 ('10^{-12} M', '-12} M'), ('10<sup>-8</sup> M', '-8</sup> M'),
+                                 ('1.2x10⁻⁸ M', '10⁻⁸ M'), ('1.2 x10⁻⁸ M', '10⁻⁸ M')]:
+            with self.subTest(fragment=fragment):
+                self.assertFalse(bridge.contains_quote(source, fragment))
+        for source, quote in [('matrix 10% human serum', '10% human serum'), ('index 100', '100'),
+                              ('value -8 M', '-8 M'), ('matrix 10⁻⁸ M', '10⁻⁸ M')]:
+            self.assertTrue(bridge.contains_quote(source, quote))
+        m = dict(origin='reported', condition='Sensor A', metric='LOD', value='3', unit='mM')
+        left = 'Sensor A had a measured detection threshold LOD of'
+        end = '3 mM'
+        for gap in ('\n\n', '\n                ', '\nFigure 1 ', '\n† ', '\nNote: ', '\nTable 2 '):
+            content = left + gap + end
+            with self.subTest(gap=gap), self.assertRaisesRegex(ValueError, '跨栏'):
+                bridge.measurements.validate(dict(kind='observed', measurement=m, quote=content),
+                    dict(kind='paper', locator='test.pdf p.1 layout chars 1-200', content=content))
+        # A wrapped result on the left may be restored without including the unrelated right column.
+        source = dict(kind='paper', locator='test.pdf p.1 chars 1-200', content=left+'\n'+end,
+                      layout_text=left+'      unrelated right column\n  '+end+'                         right')
+        bridge.measurements.validate(dict(kind='observed', measurement=m, quote=source['content']), source)
+
+    def test_plain_pdf_layout_is_bound_at_capture(self):
+        writer = PdfWriter()
+        self.add_text_page(writer, b'Group A LOD 3 mM')
+        writer.write(bridge.PAPERS / 'trial.pdf')
+        src = self.call('paper', dict(file='trial.pdf'))
+        (bridge.PAPERS / 'trial.pdf').unlink()
+        delta = self.sample('Group A LOD 3 mM', dict(origin='reported', condition='Group A', metric='LOD', value='3', unit='mM'))
+        delta['patch']['evidence']['add'][0].update(locator=src['locator'], observation_id=src['observation_id'])
+        self.assertTrue(self.call('commit', delta)['committed'])
+        self.assertNotIn('layout_text', self.call('recall', dict(observation_id='O1')))
+        self.assertEqual(self.call('recall', {})['comparison']['bound'], 1)
+        # Simulate an older database which never captured a layout, leaving the historical state intact.
+        db = bridge.sqlite3.connect(bridge.ROOT / '.research' / 'ses_test.sqlite3')
+        with db:
+            db.execute('DELETE FROM source_layout')
+        db.close()
+        self.call('commit', dict(base_version=1, patch=dict(next_checks=dict(add=['复核原页']))))
+        current = self.call('recall', {})
+        self.assertIn('measurement', current['state']['evidence'][0])
+        self.assertEqual(current['comparison']['bound'], 0)
+        self.assertEqual(current['comparison']['needs_recheck'], ['E1'])
+        audit = self.call('audit', dict(version=1, text='[E1]'))
+        self.assertEqual(audit['numeric_unbound'], ['E1'])
+        self.assertIn('历史绑定', str(audit['review_flags']))
+        ev = current['state']['evidence'][0] | dict(claim='重新报数')
+        with self.assertRaisesRegex(ValueError, '版面'):
+            self.call('commit', dict(base_version=2, patch=dict(evidence=dict(update=[ev]))))
+
+    def test_field_hints_only_offer_validated_local_rows(self):
+        line = 'Group B response median 2.40 ± 0.07 nM (SEM) n=15'
+        header = '| Matrix | LOQ (pM) | Analyte |'
+        table = header + '\n| --- | --- | --- |\n| buffer | 0.50 | RNA-X |'
+        ef = 'Ag substrate showed an EF of 1.6 × 10⁵ for dye at 5 nM.'
+        (bridge.PAPERS / 'examples.md').write_text('\n'.join([line, table, ef, line]), encoding='utf8')
+        src = self.call('paper', dict(file='examples.md'))
+        hints = src['field_hints']
+        self.assertEqual([h['measurement']['metric'] for h in hints], ['response', 'LOQ', 'EF'])
+        self.assertEqual(hints[0]['measurement']['error_type'], 'SE')
+        self.assertEqual(hints[1]['measurement']['value'], '0.50')
+        self.assertEqual(hints[1]['measurement']['matrix'], 'buffer')
+        self.assertEqual(hints[2]['measurement']['concentration'], '5 nM')
+        for hint in hints:
+            self.assertIn(hint['quote'], src['content'])
+            bridge.measurements.validate(dict(kind='observed', **hint), src)
+        self.assertEqual(self.call('recall', {})['base_version'], 0)
+        self.assertNotIn('field_hints', self.call('recall', dict(observation_id='O1')))
+        for bad in (line.replace('(SEM)', ''), table.replace('0.50', '0.50 nM'), table + '\n| buffer | 0.50 | RNA-X |',
+                    ef.replace('10⁵', '10⁵ nM'), line.replace('response', 'response     result')):
+            with self.subTest(bad=bad):
+                self.assertEqual(bridge.measurements.field_hints(src | dict(content=bad)), [])
+        self.assertEqual(bridge.measurements.field_hints(src | dict(content=line, locator='a.pdf p.1 chars 1-60')), [])
+
+    def test_superscript_requires_unique_raised_pdf_glyphs_and_original_quote(self):
+        writer = PdfWriter()
+        for size, x, y in [(8, 104, 104), (8, 104, 100), (12, 104, 104), (8, 150, 104), (8, 104, 96)]:
+            self.add_text_page(writer, (f'Sensor A LOD 10) Tj ET BT /F1 {size} Tf {x} {y} Td (-13) Tj ET '
+                                        f'BT /F1 12 Tf {x+12} 100 Td ( M').encode())
+        self.add_text_page(writer, b'Sensor A LOD 10) Tj ET BT /F1 8 Tf 104 104 Td (-13) Tj ET '
+                           b'BT /F1 12 Tf 116 100 Td ( M) Tj ET BT /F1 12 Tf 10 80 Td (Sensor B LOD 10-13 M')
+        path = bridge.PAPERS / 'powers.pdf'
+        writer.write(path)
+        source = self.call('paper', dict(file='powers.pdf'))
+        raw = 'Sensor A LOD 10-13 M'
+        self.assertEqual(source['content'], raw)
+        self.assertEqual(source['superscripts'][0]['value'], '10⁻¹³')
+        self.assertEqual(source['superscripts'][0]['offset'], raw.index('10'))
+        for page in range(2, 7):
+            with self.subTest(page=page):
+                self.assertNotIn('superscripts', self.call('paper', dict(file='powers.pdf', page=page)))
+        path.unlink()
+        self.assertEqual(self.call('recall', dict(observation_id='O1'))['superscripts'], source['superscripts'])
+        self.assertEqual(self.call('recall', dict(observation_id='O1', length=10))['superscripts'], [])
+        m = dict(origin='reported', condition='Sensor A', metric='LOD', value='10⁻¹³', unit='M')
+        delta = self.sample(raw, m)
+        row = delta['patch']['evidence']['add'][0]
+        for oid, quote, measurement in [('O2', raw, m), ('O1', raw.replace('10-13', '10⁻¹³'), m),
+                                        ('O1', raw, m | dict(value='10-13', range_low='10', range_high='13')),
+                                        ('O1', raw, m | dict(value='10⁻¹²'))]:
+            row.update(observation_id=oid, locator=self.call('recall', dict(observation_id=oid))['locator'],
+                       quote=quote, measurement=measurement)
+            with self.subTest(oid=oid, quote=quote, measurement=measurement), self.assertRaises(ValueError):
+                self.call('commit', delta)
+        row.update(observation_id='O1', locator=source['locator'], quote=raw, measurement=m)
+        self.call('commit', delta)
+        self.assertEqual(self.call('recall', {})['comparison']['matrix'][0]['value'], '10⁻¹³')
+        self.assertEqual(self.call('audit', dict(version=1, text=f'“{raw}”[E1]'))['status'], 'matched')
+
+    def test_split_exponent_runs_must_share_raised_baseline(self):
+        writer = PdfWriter()
+        for x, y, size in [(107, 104, 8), (107, 100, 8), (107, 106, 8), (107, 104, 12), (148, 104, 8)]:
+            self.add_text_page(writer, (f'Sensor A LOD 10) Tj ET BT /F1 8 Tf 104 104 Td (-) Tj ( ) Tj ET '
+                                        f'BT /F1 {size} Tf {x} {y} Td (17) Tj ET BT /F1 12 Tf {x+9} 100 Td ( M').encode())
+        writer.write(bridge.PAPERS / 'split.pdf')
+        src = self.call('paper', dict(file='split.pdf'))
+        self.assertEqual(src['content'], 'Sensor A LOD 10- 17 M')
+        self.assertEqual(src['superscripts'][0]['raw'], '10- 17')
+        self.assertEqual(src['superscripts'][0]['value'], '10⁻¹⁷')
+        for page in range(2, 6):
+            self.assertNotIn('superscripts', self.call('paper', dict(file='split.pdf', page=page)))
+        m = dict(origin='reported', condition='Sensor A', metric='LOD', value='10⁻¹⁷', unit='M')
+        delta = self.sample(src['content'], m)
+        delta['patch']['evidence']['add'][0].update(observation_id='O1', locator=src['locator'])
+        self.call('commit', delta)
+        self.assertEqual(self.call('recall', {})['comparison']['bound'], 1)
+        for fragment in ('17 M', 'Sensor A LOD 10', 'Sensor A LOD 10-'):
+            self.assertFalse(bridge.contains_quote(src['content'], fragment))
+        import pdf_typography
+        page = writer.pages[0]
+        for bad in ['10-17 M', '10- 17 M', '10-    17 M']:
+            self.assertEqual(pdf_typography.superscripts(page, src['content']+'\n'+bad, src['content'], 0, 21), [])
+        for text, layout in [('10- 179 M', '10- 17 M'), ('10- 17 M', '10- 179 M')]:
+            self.assertEqual(pdf_typography.superscripts(page, text, layout, 0, len(text)), [])
+        with self.assertRaises(ValueError):
+            bridge.measurements.validate(dict(kind='observed', quote=src['content'], measurement=m),
+                                         dict(kind='paper', locator='split.md chars 1-21', content=src['content']))
+
+    def test_tex_inline_exponent_requires_literal_closed_expression_and_unit(self):
+        val = r'\( 10 ^ { - 17 } \)'
+        text = f'Sensor A LOD {val} M'
+        m = dict(origin='reported', condition='Sensor A', metric='LOD', value=val, unit='M')
+        (bridge.PAPERS / 'wrapped.md').write_text(text, encoding='utf8')
+        self.assertEqual(self.call('paper', dict(file='wrapped.md'))['inline_powers'],
+                         [dict(offset=text.index(val), value=val, unit='M')])
+        for bad in [text + '/L', text.replace(' M', '    M'), text.replace('17', '1 7'), text.replace('17', '1\n7')]:
+            self.assertEqual(bridge.measurements.inline_powers(bad), [])
+        for valid in [val, r'\(10^{-17}\)', r'\( 2.60 \times 10 ^ { − 17 } \)']:
+            line = text.replace(val, valid)
+            source = dict(kind='paper', locator='math.md chars 1-100', content=line)
+            self.assertEqual(bridge.measurements.inline_powers(line)[0]['value'], valid)
+            bridge.measurements.validate(dict(kind='observed', quote=line, measurement=m | dict(value=valid)), source)
+        for bad in [r'\( 10 ^ { - 1 7 } \)', r'\( 10 ^ { - 17 \)', r'\( 10 - 17 \)',
+                    r'\( 10 ^ { - 17 } $', r'\( 10 ^ { - 17 }', r'\( 10 ^ { - 17 } + 1 \)']:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bridge.measurements.number(bad)
+        for fragment in ('17 } \\) M', '10 ^ { - 17 } \\) mM', r'\( 10'):
+            self.assertFalse(bridge.contains_quote(text, fragment))
+        for wrong in [dict(value='10⁻¹⁷'), dict(unit='mM'), dict(value=val.replace('17', '18'))]:
+            with self.subTest(wrong=wrong), self.assertRaises(ValueError):
+                self.call('commit', self.sample(text, m | wrong))
+        self.call('commit', self.sample(text, m))
+
+    def test_nearby_markdown_math_cannot_consume_the_next_power(self):
+        values = [r'\( 10 ^ { - 17 } \)', r'\(2.60 \times 10^{-9}\)', r'$2.60 \times 10^{-9}$']
+        for value in values:
+            text = rf'\( x \) and \(10^2\): sensor A LOD {value} M.'
+            with self.subTest(value=value):
+                self.assertEqual(bridge.measurements.inline_powers(text),
+                                 [dict(offset=text.index(value), value=value, unit='M')])
+        for bad in [r'\( 10 ^ { - \) \( 17 } \) M', r'\( 10 \div 10^{-8} \) M', r'$10^{2}$    M']:
+            self.assertEqual(bridge.measurements.inline_powers(bad), [])
+
+    def test_limit_hints_preserve_provenance_across_pdf_and_companion(self):
+        writer = PdfWriter()
+        self.add_text_page(writer, b'Sensor A LOD 10) Tj ET BT /F1 8 Tf 104 104 Td (-13) Tj ET '
+                           b'BT /F1 12 Tf 116 100 Td ( M in serum.')
+        writer.write(bridge.PAPERS / 'trial.pdf')
+        companion = bridge.PAPERS / 'trial' / 'full.md'
+        companion.parent.mkdir()
+        val = r'\( 10 ^ { - 13 } \)'
+        companion.write_text(rf'\(x\) was fixed. Sensor A LOD {val} M in serum.', encoding='utf8')
+        records = []
+        for i, name in enumerate(('trial.pdf', 'trial/full.md'), 1):
+            src = self.call('paper', dict(file=name))
+            hint, = src['field_hints']
+            self.assertEqual(hint['quote'], 'LOD ' + ('10-13' if i == 1 else val) + ' M in serum')
+            self.assertEqual(hint['measurement'], dict(origin='reported', metric='LOD', condition='serum',
+                                                       value='10⁻¹³' if i == 1 else val, unit='M'))
+            records.append(dict(id=f'E{i}', observation_id=src['observation_id'], kind='observed', claim='reported limit',
+                                locator=src['locator'], url='', **hint))
+        req = dict(id='R1', condition='reported limit', status='unresolved', evidence=['E1', 'E2'])
+        self.call('commit', dict(base_version=0, patch=dict(requirements=dict(add=[req]), evidence=dict(add=records))))
+        view = self.call('recall', {})['comparison']
+        self.assertEqual(view['bound'], 2)
+        self.assertEqual(view['companion_notation_differences'], [['E1', 'E2']])
+        wrong = records[0] | dict(measurement=records[1]['measurement'])
+        with self.assertRaises(ValueError):
+            self.call('commit', dict(base_version=1, patch=dict(evidence=dict(update=[wrong]))))
+        self.assertEqual(self.call('recall', {})['base_version'], 1)
+        for text in (f'LOD {val} M', f'LOD < {val} M in serum.', f'LOD {val} M in serum and buffer.',
+                     f'LOD {val} M    in serum.', f'LOD {val} M\n\nin serum.', f'LOD {val} M in serum, respectively.',
+                     f'LOD {val} M in serum'):
+            companion.write_text(text, encoding='utf8')
+            with self.subTest(text=text):
+                self.assertNotIn('field_hints', self.call('paper', dict(file='trial/full.md')))
+
+    def test_full_power_and_unit_required_even_for_dimensionless_results(self):
+        base = dict(condition='Sensor A', metric='LOD', origin='reported', unit='dimensionless')
+        for token, short in [('10⁻¹⁷', '10⁻¹'), ('10⁺⁹', '10'), (r'\( 10 ^ { - 17 } \)', '10 ^ { - 17 }'),
+                             ('$10^{-17}$', '10^{-17}'), ('10<sup>-17</sup>', '10<sup>-17</sup>')]:
+            line = f'Sensor A LOD {token} M'
+            for quote, value in [(line, short), (line[:-2], token)]:
+                delta = self.sample(line, base | dict(value=value))
+                delta['patch']['evidence']['add'][0]['quote'] = quote
+                with self.subTest(token=token, quote=quote), self.assertRaises(ValueError):
+                    self.call('commit', delta)
+        header = '| Sensor | LOD (M) |'
+        row = '| Sensor A | 10⁻¹⁷ |'
+        src = dict(kind='paper', locator='data.md chars 1-70', content=header+'\n| --- | --- |\n'+row)
+        for val in ['10⁻¹', '10⁻¹⁷']:
+            record = dict(kind='observed', quote=row, measurement=base | dict(value=val, table_header=header, unit='M'))
+            if val == '10⁻¹':
+                with self.assertRaises(ValueError):
+                    bridge.measurements.validate(record, src)
+            else:
+                bridge.measurements.validate(record, src)
+        self.assertEqual(self.call('recall', {})['base_version'], 0)
+        self.call('commit', self.sample('Sensor A LOD 10⁻¹⁷ M', base | dict(value='10⁻¹⁷', unit='M')))
+
+    def test_wrapped_field_still_requires_a_single_column(self):
+        left = 'Sensor A achieved a very low detection'
+        text = left + '\nlimit of 5 fM'
+        m = dict(origin='reported', condition='Sensor A', metric='detection\nlimit', value='5', unit='fM')
+        row = dict(kind='observed', quote=text, measurement=m)
+        src = dict(kind='paper', locator='trial.pdf p.1 chars 1-60', content=text, layout_text=text)
+        bridge.measurements.validate(row, src)
+        for gap in ('    ', '\n\n', '\n             ', '\n† '):
+            with self.subTest(gap=gap), self.assertRaises(ValueError):
+                bridge.measurements.validate(row, src | dict(layout_text=text.replace('\n', gap)))
+
+    def test_index_raw_typography_legacy_sync_and_collisions(self):
+        path = bridge.PAPERS / 'm.md'
+        line = 'The measured EF was 10⁷ for the test substrate.'
+        path.write_text(line, encoding='utf8')
+        obs = self.indexed_observation('substrate')
+        self.assertEqual(obs['content'], line)
+        for s in (line.replace('10⁷', '107'), line.replace('10⁷', '10⁶'), 'EF was 10'):
+            self.assertNotEqual(self.call('know', dict(action='verify_quote', paper_id='m', quote=s))['status'], 'matched')
+        conn = know_layer.connect()
+        with conn:
+            conn.execute('UPDATE file_index SET format_version=1')
+            conn.execute("INSERT INTO claims(paper_id,concept,quote,anchor,heading_path,model,prompt_id) "
+                         "VALUES('m','EF','bogus','pdeadbeef','','test','v1')")
+        conn.close()
+        with self.assertRaisesRegex(ValueError, 'sync'):
+            self.call('know', dict(action='read_anchor', cite=obs['cite']))
+        self.assertEqual(self.call('know', dict(action='sync'))['indexed'], 1)
+        with self.assertRaisesRegex(ValueError, 'claim'):
+            self.call('know', dict(action='read_anchor', cite='cite://m/pdeadbeef'))
+        path.write_text(line + '\n' + line.replace('10⁷', '107'), encoding='utf8')
+        with self.assertRaisesRegex(ValueError, 'sync'):
+            self.call('know', dict(action='read_anchor', cite=obs['cite']))
+        self.call('know', dict(action='sync'))
+        with self.assertRaisesRegex(ValueError, '多个段落'):
+            self.call('know', dict(action='read_anchor', cite=obs['cite']))
+        self.assertEqual(self.call('recall', {})['recovery']['sources'], 1)
+
+    def test_anchor_never_archives_neighbors_or_borrows_pages(self):
+        writer = PdfWriter()
+        for line in (b'Alpha unique text', b'Beta neighboring data'):
+            self.add_text_page(writer, line)
+        writer.write(bridge.PAPERS / 'trial.pdf')
+        obs = self.indexed_observation('Alpha')
+        self.assertEqual(obs['context_only'][0]['page'], 2)
+        self.assertNotIn('Beta', self.call('recall', dict(observation_id='O1'))['content'])
+        delta = self.sample('Beta neighboring data', {})
+        ev = delta['patch']['evidence']['add'][0]
+        ev.pop('measurement')
+        ev.update(locator=obs['locator'], observation_id='O1')
+        with self.assertRaises(ValueError):
+            self.call('commit', delta)
+        ev.update(quote='Alpha unique text')
+        self.call('commit', delta)
+        self.assertEqual(self.call('audit', dict(version=1, text='p.1 [E1]'))['status'], 'matched')
+        self.assertEqual(self.call('audit', dict(version=1, text='p.2 [E1]'))['status'], 'issues')
+        self.assertEqual(bridge.measurements.document(ev), 'trial.pdf')
 
     def test_know_layer_sync_search_anchor_verify_and_flag(self):
         # 1. Drop a Markdown paper, a PDF, and a paper-prep doi_map.json into papers/

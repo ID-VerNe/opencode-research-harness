@@ -67,8 +67,7 @@ def run_paper_prep(article_dir, step='all', llm_verify=False, dry_run=False):
     env['PYTHONPATH'] = os.pathsep.join(extra_paths + ([env['PYTHONPATH']] if env.get('PYTHONPATH') else []))
     proc = subprocess.run(cmd, cwd=PAPER_TOOLS / 'paper-prep', env=env, capture_output=True, text=True, encoding='utf-8', errors='replace')
     if proc.returncode != 0:
-        err_tail = (proc.stderr or proc.stdout or '').strip().splitlines()[-3:]
-        raise RuntimeError(f'paper-prep 执行失败（exit={proc.returncode}）：' + ' | '.join(err_tail)[:400])
+        raise RuntimeError(f'paper-prep 执行失败（exit={proc.returncode}），请在本机检查预处理配置。')
     return dict(prep_completed=True, step=step, dry_run=dry_run, llm_verify=llm_verify)
 
 
@@ -84,8 +83,7 @@ def run_know_ingest(ocr_dir, derived_dir, db_path, kb_dir, doi_map=None, metadat
         cmd.extend(['--metadata-dir', str(metadata_dir)])
     proc = subprocess.run(cmd, cwd=PAPER_TOOLS / 'know', capture_output=True, text=True, encoding='utf-8', errors='replace')
     if proc.returncode != 0:
-        err_tail = (proc.stderr or proc.stdout or '').strip().splitlines()[-3:]
-        raise RuntimeError(f'know ingest 执行失败（exit={proc.returncode}）：' + ' | '.join(err_tail)[:400])
+        raise RuntimeError(f'know ingest 执行失败（exit={proc.returncode}），请在本机检查入库配置。')
     return dict(ingested=True, project=project)
 
 

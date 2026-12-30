@@ -70,6 +70,8 @@ def children(folder):
 def paper(db, args):
     name = args.get('file')
     if not name:
+        if {'file', 'page', 'layout'} & args.keys():
+            raise ValueError('请单独用 file 指定非空相对路径；列目录只用 folder、offset 和 limit。')
         folder = paper_path(args.get('folder', ''))
         start, limit = args.get('offset', 0), args.get('limit', 20)
         if (not folder.is_dir() or type(start) is not int or start < 0
@@ -122,6 +124,25 @@ def paper(db, args):
     prev = db.execute("SELECT id FROM sources WHERE kind='paper' AND locator=? AND content=? ORDER BY id LIMIT 1",
                       (full_locator, chunk)).fetchone()
     source = record(db, 'paper', full_locator, '', chunk)
+    layout_text = None
+    if path.suffix.lower() == '.pdf' and not layout:
+        try:
+            layout_text = pdf.pages[page - 1].extract_text(extraction_mode='layout') or ''
+        except Exception:
+            # Preserve the plain receipt for reading, but fail closed on numeric binding.
+            layout_text = ''
+        db.execute('INSERT INTO source_layout VALUES (?,?)', (source['observation_id'][1:], layout_text))
+        extra['layout_available'] = bool(layout_text.strip())
+        from pdf_typography import superscripts
+        marks = superscripts(pdf.pages[page - 1], text, layout_text, offset, end)
+        if marks:
+            db.execute('INSERT INTO source_superscripts VALUES (?,?)', (source['observation_id'][1:], json.dumps(marks)))
+            extra.update(superscripts=marks, typography_note='同页字形位置支持上标。quote 照录 content 中的 raw；measurement.value 用对应的上标 value，勿改动引文。')
+    if path.suffix.lower() == '.md' and (powers := measurements.inline_powers(chunk)):
+        extra.update(inline_powers=powers, math_note='此处 value 包括原文的数学定界符和空格，unit 在括号外。照录原文，仍须从同条引文核对指标、条件和单位。')
+    hints = measurements.field_hints(source | extra | {'layout_text': layout_text})
+    if hints:
+        extra.update(field_hints=hints, hint_scope='仅供逐项核对字段。须从本条 content 确认条件与原意；如相符可复制 quote 和 measurement。研究角色 study_role 放在 evidence 层。')
     if prev:
         extra['duplicate_of'] = f'O{prev[0]}'
         extra['duplicate_hint'] = f'本会话已在 O{prev[0]} 读取过相同片段，无需重复读取。'
@@ -144,7 +165,14 @@ def observation(db, oid):
         return None
     row = db.execute('SELECT kind,locator,url,content,captured FROM sources WHERE id=?',
                      (oid[1:],)).fetchone()
-    return dict(row) if row else None
+    if not row:
+        return None
+    result = dict(row)
+    if re.search(r'\.pdf p\.\d+ chars ', row['locator'], re.I):
+        saved = db.execute('SELECT marks FROM source_superscripts WHERE id=?', (oid[1:],)).fetchone()
+        if saved:
+            result['superscripts'] = json.loads(saved[0])
+    return result
 
 
 PAGE_LABEL = re.compile(r'(?i)(?:\bp\.\s*([0-9]+)|第\s*([0-9]+)\s*页)')
@@ -167,7 +195,7 @@ def review_lines(text, evidence, issues):
         body = re.sub(r'“[^“”]*”|"[^"]*"', '', REFERENCE.sub('', line))
         pages = PAGE_LABEL.findall(body)
         if len(pages) == 1:
-            expected = re.search(r'\.pdf p\.(\d+)(?: layout)? chars \d+-\d+$', item['locator'], re.I)
+            expected = re.search(r'\.pdf p\.(\d+)(?: layout)? (?:chars \d+-\d+|para\.\d+ cite://\S+)$', item['locator'], re.I)
             if not expected or expected[1] != ''.join(pages[0]):
                 issues.append(f'第 {n} 行：{eid} 与所标物理页不符或不是 PDF 来源。')
         body = re.sub(r'^\s*\d+[.、)]\s*', '', PAGE_LABEL.sub('', body))
@@ -219,7 +247,62 @@ def quote_position(source, item):
     start = int(loc[3])
     return dict(observation_id=item['observation_id'], page=int(loc[1]) if loc[1] else None,
                 layout=bool(loc[2]), first_span=[start+left, start+right], matches=len(matches),
-                wide_gap=bool(loc[2] and re.search(r'[ \t]{4,}', source['content'][left:right+1])))
+                wide_gap=bool(re.search(r' {4,}|\t', source['content'][left:right+1])))
+
+
+def comparison_view(db, state):
+    """Keep legacy measurements in their snapshot, but recheck before using them for comparison."""
+    invalid = []
+    checked = []
+    for item in state['evidence']:
+        if 'measurement' in item:
+            source = observation(db, item['observation_id'])
+            try:
+                if (not source or measurements.legacy_anchor(item['locator'])
+                        or (source['url'], source['locator']) != (item['url'], item['locator'])
+                        or not contains_quote(source['content'], item['quote'])):
+                    raise ValueError('缺少完整来源')
+                if re.search(r'\.pdf p\.\d+ chars ', item['locator'], re.I):
+                    layout = db.execute('SELECT text FROM source_layout WHERE id=?', (item['observation_id'][1:],)).fetchone()
+                    source['layout_text'] = layout[0] if layout else None
+                measurements.validate(item, source)
+            except ValueError:
+                invalid.append(item['id'])
+                item = {k: v for k, v in item.items() if k != 'measurement'}
+        checked.append(item)
+    return measurements.compare(state | {'evidence': checked}) | {'needs_recheck': invalid}
+
+
+def interpretation_signals(text, evidence, excluded):
+    """Conservative checks on paraphrases; only explicit single-source label reversals block selection."""
+    conflicts, unnamed, strong = set(), set(), []
+    # Preserve line numbers and IDs while removing quoted content, even for a multiline quote.
+    body = re.sub(r'“[^“”]*”|"[^"]*"', lambda match: '\n' * match[0].count('\n'), text)
+    for n, line in enumerate(body.splitlines(), 1):
+        ids = set(REFERENCE.findall(line))
+        if measurements.STRONG.search(line) and not re.search(r'不能|不应|无法|不足|不代表|未能|没有|\b(?:not|cannot)\b', line, re.I):
+            strong.append(n)
+        if len(ids) != 1:
+            continue
+        eid = ids.pop()
+        m = evidence.get(eid, {}).get('measurement')
+        if eid in excluded or not m or m['origin'] != 'reported':
+            continue
+        claim = REFERENCE.sub('', line).strip()
+        if m['condition'].casefold() not in text.casefold():
+            unnamed.add(eid)
+        if m.get('error_type') not in ('SD', 'SE') or not m.get('error'):
+            continue
+        # Do not treat a question, quoted example, negation or hypothetical as an assertion.
+        wrong = 'SE' if m['error_type'] == 'SD' else 'SD'
+        label = r'(?:标准误(?:差)?|standard error(?: of the mean)?|SEM?(?![A-Za-z]))' if wrong == 'SE' else r'(?:标准差|standard deviation|SD(?![A-Za-z]))'
+        subject = r'(?:误差(?:项|条)?|±(?:\s*' + re.escape(m['error']) + r')?|(?<![\d.])' + re.escape(m['error']) + r'|\berror(?: bar)?)'
+        for phrase in re.split(r'[。；;！!\n]', claim):
+            if re.search(r'不|未|无|若|假[设如]|能否|是否|可能|误[称判读]|错误|[？?]|\b(?:not|cannot|if|whether|incorrect|wrong|may|might)\b', phrase, re.I):
+                continue
+            if re.search(subject + r'\s*(?:是|为|表示|代表|指的是|标为|[:：=]|is|represents)\s*' + label, phrase, re.I):
+                conflicts.add(eid)
+    return dict(error_type_conflicts=sorted(conflicts), condition_not_named=sorted(unnamed), strong_claim_lines=strong[:10])
 
 
 def citation_check(db, state, text):
@@ -245,21 +328,37 @@ def citation_check(db, state, text):
         elif len(positions) < 20 and (location := quote_position(source, item)):
             positions[eid] = location
 
-    pairs = re.findall(r'(?:“([^“”]*)”|"([^"]*)")(?:[^\S\r\n]*\[(E[1-9][0-9]*)\])?', text)
+    pairs = list(re.finditer(r'(?:“([^“”]*)”|"([^"]*)")(?:[^\S\r\n]*\[(E[1-9][0-9]*)\])?', text))
     if text.count('“') + text.count('”') + text.count('"') != 2 * len(pairs):
         issues.append('有未配对或嵌套的双引号，无法判断引文边界。')
-    unlinked = sum(not eid for _, _, eid in pairs)
+    # Locate the closing delimiter without copying answer text into repair messages.
+    unlinked = sum(not match[3] for match in pairs)
     if unlinked:
-        issues.append(f'{unlinked} 处双引号文字缺少紧随其后的 [E编号]。编号放在同一行右引号之后，如 “原文”[E1]。待核说法和标题请去掉双引号。')
+        places = []
+        for index, match in enumerate(pairs, 1):
+            if not match[3]:
+                line = 1 + text.count('\n', 0, match.end())
+                places.append(f'第 {line} 行（全文第 {index} 处）')
+                if len(places) == 4:
+                    break
+        issues.append(f'{unlinked} 处双引号文字缺少紧随其后的 [E编号]。右引号位置：{"、".join(places)}。'
+                      '直接引文须与已提交原文相符，编号紧跟同一行右引号。转述、标题和术语去掉双引号，不要猜补编号。')
     matched = 0
-    for index, (curly, straight, eid) in enumerate(pairs, 1):
+    quoted_ids = []
+    for index, match in enumerate(pairs, 1):
+        curly, straight, eid = match.groups()
         if not eid:
             continue
-        if eid in evidence and contains_quote(evidence[eid]['quote'], curly or straight):
+        if eid in evidence and contains_quote(evidence[eid]['quote'], curly if curly is not None else straight):
             matched += 1
+            if eid not in quoted_ids:
+                quoted_ids.append(eid)
         else:
             issues.append(f'第 {index} 处引文：未在 {eid} 的已提交引文中连续匹配。')
     review = review_lines(text, evidence, issues)
+    for eid in ids:
+        if eid in evidence and measurements.legacy_anchor(evidence[eid]['locator']):
+            review.append(f'{eid}：旧版锚点可能包含邻段或归一化数字，须重新回读原文。')
     for eid, location in positions.items():
         if location['matches'] > 1 or location['wide_gap']:
             review.append(f'{eid}：原文重复或跨过版面空白，请核对物理页、表头和栏位。')
@@ -268,9 +367,20 @@ def citation_check(db, state, text):
     missing = sorted(opposing_ids(state).difference(ids))
     if missing:
         review.insert(0, '未引用反证 ' + ','.join(missing[:8]) + '，需判断是否影响结论。')
-    comparison = measurements.compare(state)
+    comparison = comparison_view(db, state)
+    signals = interpretation_signals(text, evidence, comparison['needs_recheck'])
+    if signals['error_type_conflicts']:
+        review.insert(0, '转述的 SD/SE 与已绑定误差类型冲突：' + ','.join(signals['error_type_conflicts'][:8]))
+    if comparison['needs_recheck']:
+        review.insert(0, '历史绑定未通过当前规则，已排除出比较矩阵，须回读后核对：' + ','.join(comparison['needs_recheck'][:8]))
+    if comparison['opposing_records'] > comparison['opposing_documents']:
+        review.append('多条反证来自同一文档或配套文件。保留每条编号，不能按条数推断独立反例数。')
+    counts = comparison['reported_field_counts']
+    if (any('not_recorded' in row for row in comparison['matrix']) and comparison['bound_by_origin']['reported']
+            and not any(counts[k] for k in ('analyte', 'subject', 'matrix', 'context', 'method'))):
+        review.append('已绑定报告值均未分项记录对象、基质或实验方法。回查原文，区分条件缺失与实际反例。')
     if comparison['companion_disagreements']:
-        review.insert(0, 'PDF 与配套 Markdown 的结构化数值不一致，请以原 PDF 为准并保留冲突记录。')
+        review.insert(0, 'PDF 与配套 Markdown 的测量字段不一致，请回查原 PDF 并保留差异。')
     elif comparison['possible_disagreements']:
         review.insert(0, '同指标、同条件的结构化记录存在差异；保留双方数据并回查原页。')
     if comparison['non_comparable_matrices']:
@@ -279,6 +389,9 @@ def citation_check(db, state, text):
         review.append('同对象与指标在不同实验条件/数据集/队列下有记录，直接排名或合并前需分层比较。')
     if comparison['unit_mismatches']:
         review.append('同分析物与指标存在不同单位（如摩尔浓度与质量浓度），换算前不可直接比较数值大小。')
+    if comparison['comparison_gaps']:
+        fields = sorted({field for gap in comparison['comparison_gaps'] for field in gap['fields']})
+        review.append('同条件记录存在不同或缺失的比较字段，须分层核对：' + '、'.join(fields))
     cited_reviews = [eid for eid in comparison['review_citations'] if eid in ids]
     if cited_reviews and not re.search(r'综述|转引|二次引用|review', text, re.I):
         review.insert(0, '引用了综述转引证据 ' + ','.join(cited_reviews[:6]) + '，不能当作独立原始实验重复计数。')
@@ -287,6 +400,8 @@ def citation_check(db, state, text):
         review.insert(0, '引用了疑似重复报告证据 ' + ','.join(cited_dups[:6]) + '，请说明同源关系避免重复计数。')
     if any(len(set(group).intersection(ids)) > 1 for group in comparison['shared_doi_groups']):
         review.insert(0, '多条引文或链接出现同一 DOI，需追查原始研究，避免重复计数。')
+    if any(len(set(group).intersection(ids)) > 1 for group in comparison['matching_reports']):
+        review.append('不同文件报告的测量字段相同。请核对转引和原始样本，数值相同不能确定研究同源或独立。')
     unbound = []
     unbound_no_reason = []
     inferred_ids = []
@@ -294,7 +409,7 @@ def citation_check(db, state, text):
         if eid not in evidence:
             continue
         e = evidence[eid]
-        if 'measurement' not in e and NUMBER.search(e['quote']):
+        if ('measurement' not in e or eid in comparison['needs_recheck']) and NUMBER.search(e['quote']):
             unbound.append(eid)
             if not e.get('unbound_reason'):
                 unbound_no_reason.append(eid)
@@ -322,18 +437,15 @@ def citation_check(db, state, text):
     if draft_ids and draft_ids != set(ids):
         review.append('与本版草稿引用的证据集合不同，请核对变更和遗漏。')
     status = 'issues' if issues else 'matched' if ids else 'no_citations'
-    return dict(status=status, citation_ids=ids, matched_quotes=matched, unlinked_quotes=unlinked, snippet_ids=snippets,
-                issues=issues, review_flags=review[:10], missing_opposing=missing,
+    return dict(status=status, citation_ids=ids, matched_quotes=matched, quoted_ids=quoted_ids,
+                unlinked_quotes=unlinked, snippet_ids=snippets,
+                 issues=issues, review_flags=review[:10], missing_opposing=missing, interpretation=signals,
                 numeric_unbound=unbound, unbound_without_reason=unbound_no_reason,
                 inferred_measurements=inferred_ids, comparison=comparison, verification_passed=False, positions=positions,
                 scope='核对编号、双引号直接引文及单证据行的单一 p.N/第N页标注。review_flags 为人工复核提示，不判断推论。')
 
 
-def quote_pattern(excerpt):
-    # Do not accept “3%” as a quote of “13%”, “0.3%” or “−3%”.
-    left = r'(?<![\d+−-])(?<!\d[.,])' if excerpt[0].isdigit() else ''
-    right = r'(?!\d|[.,]\d|[eE][+-]?\d)' if excerpt[-1].isdigit() else ''
-    return re.compile(left + re.escape(excerpt) + right)
+quote_pattern = measurements.quote_pattern
 
 
 def contains_quote(content, quote):
@@ -374,6 +486,9 @@ def state_view(state, args):
         opposing_only = bool(args.get('opposing_only', False))
         opposing = opposing_ids(state)
         needle = q_str.strip().lower()
+        start = args.get('match_offset', 0)
+        if type(start) is not int or start < 0:
+            raise ValueError('match_offset 须为非负整数。')
         matches = []
         for e in state['evidence']:
             if opposing_only and e['id'] not in opposing:
@@ -383,17 +498,18 @@ def state_view(state, args):
                 if needle not in haystack:
                     continue
             matches.append(e | {'opposing': e['id'] in opposing})
-        return dict(matches=matches[:15], total_matches=len(matches), truncated=len(matches) > 15)
+        return dict(matches=matches[start:start+15], total_matches=len(matches), truncated=len(matches) > start+15,
+                    next_match_offset=start+15 if len(matches) > start+15 else None)
     raw = json.dumps(state, ensure_ascii=False, separators=(',', ':'))
     width = args.get('part_size', STATE_CHARS)
-    if type(width) is not int or not 1 <= width <= STATE_CHARS:
+    if type(width) is not int or not 1 <= width <= 16000:
         raise ValueError('part_size 超出范围。')
     if len(raw) <= width and 'part' not in args:
         return dict(state=state)
     count = (len(raw) + width - 1) // width
     if 'part' not in args:
-        return dict(state=progress(state), partial=True, parts=count,
-                    next='这里只是索引。用 version 和 part=1 至 parts 分段回读完整快照；按顺序连接 state_json。')
+        return dict(state=progress(state), partial=True, parts=count, state_chars=len(raw),
+                    next='这里只是索引，不能提交。逐次单独用相同 version 和 part=1 至 parts 读完整快照；改变 part_size 时从 1 重新读。')
     part = args['part']
     if type(part) is not int or not 1 <= part <= count:
         raise ValueError(f'快照分段范围：1–{count}。')
@@ -407,15 +523,33 @@ def recovery(db, version):
     unlinked = db.execute('SELECT COUNT(*) FROM source_links WHERE linked IS NULL').fetchone()[0]
     ids = db.execute('SELECT id FROM source_links WHERE linked IS NULL ORDER BY id DESC LIMIT 8')
     question = db.execute('SELECT question FROM research_topic WHERE id=1').fetchone()
-    revisions = [dict(version=r[0], text=r[1]) for r in db.execute(
-        'SELECT version, text FROM topic_revisions ORDER BY id DESC LIMIT 5').fetchall()][::-1]
+    first_prompt = db.execute('SELECT id, length(text), substr(text,1,1500) FROM user_prompts ORDER BY id LIMIT 1').fetchone()
+    latest = db.execute('SELECT id, length(text), text FROM user_prompts ORDER BY id DESC LIMIT 1').fetchone()
+    revisions = [dict(version=r[0], text=r[1], **({'prompt_id': r[2]} if r[2] is not None else {})) for r in db.execute(
+        'SELECT r.version, r.text, p.prompt_id FROM topic_revisions r '
+        'LEFT JOIN revision_prompts p ON p.revision_id=r.id ORDER BY r.id DESC LIMIT 5').fetchall()][::-1]
     return dict(sources=total, since_commit=total-mark[0] if mark else None if version else total,
-                original_question=question[0] if question else None,
+                original_question=question[0] if question else first_prompt[2] if first_prompt and not version else None,
+                first_prompt_id=first_prompt[0] if first_prompt else None,
+                first_prompt_chars=first_prompt[1] if first_prompt else None,
+                latest_prompt_id=latest[0] if latest else None, latest_prompt_chars=latest[1] if latest else None,
+                latest_no_commit=bool(latest and re.search('不提交|不要提交|无需提交|禁止提交', latest[2])),
                 user_revisions=revisions,
                 tracked_from=first, unlinked_count=unlinked, unlinked_preview=[f'O{r[0]}' for r in ids])
 
 
 def read_subset(db, args):
+    if 'prompt_id' in args:
+        pid, start, width = args['prompt_id'], args.get('offset', 0), args.get('length', 1500)
+        if (set(args) - {'prompt_id', 'offset', 'length'} or type(pid) is not int or not 1 <= pid < 2**63
+                or type(start) is not int or not 0 <= start < 2**63 - 1 or type(width) is not int or not 1 <= width <= PAGE):
+            raise ValueError('prompt_id 单独使用，可配 offset 和 length（1–6000）。')
+        row = db.execute('SELECT substr(text,?,?), length(text) FROM user_prompts WHERE id=?',
+                         (start + 1, width, pid)).fetchone()
+        if not row or start >= row[1]:
+            raise ValueError('本会话没有该用户问题或偏移超出范围。')
+        return dict(prompt_id=pid, text=row[0], total_chars=row[1], offset=start,
+                    next_offset=start+width if start+width < row[1] else None)
     if 'unlinked_after' in args:
         start = args['unlinked_after']
         if set(args) != {'unlinked_after'} or type(start) is not int or not 0 <= start < 2**63:
@@ -436,6 +570,8 @@ def read_subset(db, args):
         if type(start) is not int or type(width) is not int or not 0 <= start < len(text) or not 1 <= width <= PAGE:
             raise ValueError('来源内 offset 从 0 开始，length 为 1–6000。')
         end = start + width
+        if 'superscripts' in row:
+            row['superscripts'] = [m for m in row['superscripts'] if start <= m['offset'] and m['offset'] + len(m['raw']) <= end]
         row.update(content=text[start:end], offset=start, next_offset=end if end < len(text) else None,
                    total_chars=len(text))
     return {'observation_id': oid, **row}
@@ -447,27 +583,38 @@ def review_packet(db, state, args):
     check = citation_check(db, state, answer)
     if check['status'] != 'matched':
         raise ValueError('先更正原回答的编号或引文，再进行独立复查。')
+    if check['missing_opposing'] and not args.get('deep'):
+        raise ValueError('原回答漏引已标反证，请先补充反证或使用深度复查。')
     candidates = {'C0': answer}
     draft = state['draft_answer']
-    if draft.strip() and draft.strip() != answer.strip():
+    if not args.get('deep') and draft.strip() and draft.strip() != answer.strip():
         draft_check = citation_check(db, state, draft)
         if draft_check['status'] == 'matched' and not draft_check['missing_opposing']:
             candidates['C1'] = draft
     packet = dict(question=args['question'], candidates=candidates,
                   evidence=state['evidence'], requirements=state['requirements'],
                   conflicts=state['conflicts'], blockers=state['blockers'], next_checks=state['next_checks'],
-                  review_flags=check['review_flags'], comparison=check['comparison'],
-                  missing_opposing=check['missing_opposing'], numeric_unbound=check['numeric_unbound'])
+                  review_flags=check['review_flags'], comparison=check['comparison'], interpretation=check['interpretation'],
+                  missing_opposing=check['missing_opposing'], numeric_unbound=check['numeric_unbound'],
+                  matched_quotes=check['matched_quotes'], citation_ids=check['citation_ids'],
+                  inferred_measurements=check['inferred_measurements'], unbound_without_reason=check['unbound_without_reason'])
     if len(json.dumps(packet, ensure_ascii=False)) > 16000:
         raise ValueError('复查材料超过 16000 字符，未截断证据或请求模型。请分题复核。')
     inserted = db.execute('INSERT OR IGNORE INTO review_requests VALUES (?,?)',
                           (args['request_id'], args['version']))
+    if inserted.rowcount and args.get('deep'):
+        # Persist the initial answer in the request transaction. A process may
+        # exit after accepting the command but before reserving its first call.
+        initial = dict(calls=0, candidates=candidates, done=False, rounds=[])
+        db.execute('INSERT INTO review_journal(request_id,version,state) VALUES (?,?,?)',
+                   (args['request_id'], args['version'], json.dumps(initial, ensure_ascii=False)))
     if not inserted.rowcount:
         saved = db.execute('SELECT state FROM review_journal WHERE request_id=? AND version=?',
                            (args['request_id'], args['version'])).fetchone()
         if saved:
             journal = json.loads(saved['state'])
-            if not journal.get('done'):
+            if (not journal.get('done') and args.get('deep') and type(journal.get('calls')) is int
+                    and journal.get('candidates', {}).get('C0') == answer):
                 packet['journal'] = journal
                 return packet
         raise ValueError('本轮独立复查预算已用完，不重复请求。')
@@ -494,6 +641,11 @@ def select_review(raw, candidates, selection_only=False):
                 selected_text=candidates[identity], verification_passed=False)
 
 
+def follow_up_ids(state):
+    return {eid for check in state['next_checks'] if re.search(r'\w', REFERENCE.sub('', check))
+            for eid in REFERENCE.findall(check)}
+
+
 def validate_delta(research, runtime, args):
     """Pass the original delta schema to Ichnia; keep extensions in the same snapshot."""
     if (set(args) != {'base_version', 'patch'} or type(args['base_version']) is not int
@@ -504,7 +656,7 @@ def validate_delta(research, runtime, args):
     unbound_reasons = {}
     study_roles = {}
     valid_roles = {'primary_study', 'review_citation', 'duplicate_report', 'unspecified'}
-    previous = {e['id'] for e in (runtime._research_state or {}).get('evidence', []) if 'measurement' in e}
+    previous = {e['id']: e for e in (runtime._research_state or {}).get('evidence', [])}
     for row in data['evidence']:
         if 'study_role' in row:
             role = row.pop('study_role')
@@ -520,9 +672,11 @@ def validate_delta(research, runtime, args):
             if row['id'] in unbound_reasons:
                 raise ValueError(row['id'] + ': 不能同时填写 measurement 和 unbound_reason。')
             bound[row['id']] = row.pop('measurement')
-        elif row['id'] in previous:
+        elif 'measurement' in previous.get(row['id'], {}):
             raise ValueError(row['id'] + ': 更新时请保留 measurement；需撤回时显式删除旧记录。')
     merged = research.validate_full(dict(base_version=args['base_version'], state=data), runtime)
+    follow_up = follow_up_ids(merged)
+    prior_tasks = follow_up_ids(runtime._research_state) if runtime._research_state else set()
     for row in merged['evidence']:
         if row['id'] in study_roles:
             row['study_role'] = study_roles[row['id']]
@@ -530,6 +684,19 @@ def validate_delta(research, runtime, args):
             row['unbound_reason'] = unbound_reasons[row['id']]
         if row['id'] in bound:
             row['measurement'] = bound[row['id']]
+        if (previous.get(row['id'], {}).get('unbound_reason') and NUMBER.search(row['quote'])
+                and row['id'] not in bound and row['id'] not in unbound_reasons):
+            raise ValueError(f"{row['id']}: 数字仍未绑定，请保留 unbound_reason 和核对任务。")
+        # Grandfather unchanged old snapshots. Do not silently drop a linked task
+        # while its data still carries an unresolved binding reason.
+        if (row['id'] in unbound_reasons and row['id'] not in follow_up
+                and (row != previous.get(row['id']) or row['id'] in prior_tasks)):
+            raise ValueError(f"{row['id']}: unbound_reason 须在 next_checks 中保留带 [{row['id']}] 的具体核对任务。")
+        if row == previous.get(row['id']):
+            continue  # Keep an unchanged historical receipt readable under a stricter contract.
+        if measurements.legacy_anchor(row['locator']):
+            raise ValueError('旧版锚点缺少段落边界，请重新 sync 并回读原文。')
+        if row['id'] in bound:
             try:
                 measurements.validate(row, runtime._research_observations[row['observation_id']])
             except ValueError as exc:
@@ -556,6 +723,9 @@ def know_op(db, args):
             cite=args.get('cite'), paper_id=args.get('paper_id'),
             anchor=args.get('anchor'), context_window=args.get('context_window', 1),
         )
+        path = paper_path(res['source_rel'])
+        if not path.is_file() or know_layer._file_sha256(path) != res.pop('source_sha256'):
+            raise ValueError('索引与当前文件不一致，请先 sync 再回读。')
         # Record the retrieved paragraph as a session observation so commit_research_state & audit can cite it directly.
         source = record(db, 'paper', res['locator'], '', res['content'])
         return source | {k: v for k, v in res.items() if k not in ('locator', 'content')}
@@ -585,32 +755,49 @@ def prep_op(args):
     raise ValueError('prep.action 须为 status、sync 或 prep。')
 
 
-def process(db, op, args, question=None):
+def process(db, op, args, question=None, prompt=None):
     db.executescript('''
         CREATE TABLE IF NOT EXISTS sources(id INTEGER PRIMARY KEY, kind TEXT, locator TEXT,
           url TEXT, content TEXT, captured TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE INDEX IF NOT EXISTS paper_locator ON sources(locator) WHERE kind='paper';
         CREATE TABLE IF NOT EXISTS versions(version INTEGER PRIMARY KEY, state TEXT,
           committed TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS checkpoints(version INTEGER PRIMARY KEY, source_id INTEGER);
+        CREATE TABLE IF NOT EXISTS source_layout(id INTEGER PRIMARY KEY, text TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS source_superscripts(id INTEGER PRIMARY KEY, marks TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS review_requests(request_id TEXT PRIMARY KEY, version INTEGER);
         CREATE TABLE IF NOT EXISTS review_journal(request_id TEXT PRIMARY KEY, version INTEGER,
           state TEXT, updated TEXT DEFAULT CURRENT_TIMESTAMP);
         CREATE TABLE IF NOT EXISTS source_links(id INTEGER PRIMARY KEY, linked INTEGER);
         CREATE INDEX IF NOT EXISTS unlinked ON source_links(id) WHERE linked IS NULL;
         CREATE TABLE IF NOT EXISTS research_topic(id INTEGER PRIMARY KEY, question TEXT);
+        CREATE TABLE IF NOT EXISTS user_prompts(id INTEGER PRIMARY KEY, message_id TEXT UNIQUE NOT NULL, text TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS topic_revisions(id INTEGER PRIMARY KEY, version INTEGER, text TEXT,
           recorded TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE TABLE IF NOT EXISTS revision_prompts(revision_id INTEGER PRIMARY KEY, prompt_id INTEGER NOT NULL);
     ''')
+    # Record actual user turns before the first commit, independently of failed tool transactions.
+    if prompt and op in ('recall', 'commit', 'know', 'prep', 'paper', 'capture_prompt'):
+        if (not isinstance(prompt.get('id'), str) or not prompt['id'] or not isinstance(prompt.get('text'), str)
+                or not prompt['text'].strip() or '\x00' in prompt['text']):
+            raise ValueError('无效的用户问题。')
+        db.execute('INSERT OR IGNORE INTO user_prompts(message_id,text) VALUES (?,?)', (prompt['id'], prompt['text']))
+        db.commit()
+        if op == 'capture_prompt':
+            return dict(captured=True)
     db.execute('BEGIN' if op in ('recall', 'audit', 'resume') else 'BEGIN IMMEDIATE')
     if op == 'know':
         return know_op(db, args)
     if op == 'prep':
         return prep_op(args)
     if op == 'paper':
-        from pypdf.errors import PyPdfError
+        read_errors = (OSError, UnicodeError)
+        if str(args.get('file', '')).lower().endswith('.pdf'):
+            from pypdf.errors import PyPdfError
+            read_errors += (PyPdfError,)
         try:
             return paper(db, args)
-        except (OSError, PyPdfError, UnicodeError) as exc:
+        except read_errors as exc:
             raise ValueError('无法读取材料，请检查访问权限、PDF 完整性及加密状态，或文本 UTF-8 编码。') from exc
     if op == 'search':
         return search(db, args)
@@ -620,16 +807,29 @@ def process(db, op, args, question=None):
         if not isinstance(rid, str) or not rid or type(target) is not int or target < 1:
             raise ValueError('review_checkpoint 缺少有效 request_id 或 version。')
         if 'state' in args:
+            if not db.execute('SELECT 1 FROM review_requests WHERE request_id=? AND version=?', (rid, target)).fetchone():
+                raise ValueError('复查请求或版本不匹配。')
+            saved = db.execute('SELECT state FROM review_journal WHERE request_id=? AND version=?', (rid, target)).fetchone()
+            prior = json.loads(saved[0]) if saved else {'calls': 0}
+            calls = prior.get('calls')
+            if prior.get('done') or type(calls) is not int or args.get('expected_calls') != calls:
+                raise ValueError('复查进度已变化或缺少预算记录。')
+            if args.get('reserve'):
+                if calls >= 8:
+                    raise ValueError('深度复查累计调用预算耗尽。')
+                calls += 1
+            state = args['state'] | {'calls': calls}
             db.execute('INSERT INTO review_journal(request_id, version, state, updated) VALUES (?,?,?,CURRENT_TIMESTAMP) '
-                       'ON CONFLICT(request_id) DO UPDATE SET state=excluded.state, updated=CURRENT_TIMESTAMP',
-                       (rid, target, json.dumps(args['state'], ensure_ascii=False, separators=(',', ':'))))
-            return dict(saved=True)
+                        'ON CONFLICT(request_id) DO UPDATE SET state=excluded.state, updated=CURRENT_TIMESTAMP',
+                       (rid, target, json.dumps(state, ensure_ascii=False, separators=(',', ':'))))
+            return dict(saved=True, calls=calls)
         row = db.execute('SELECT state FROM review_journal WHERE request_id=? AND version=?', (rid, target)).fetchone()
         return dict(state=json.loads(row['state']) if row else None)
     if op == 'recall':
-        if {'unlinked_after', 'observation_id', 'offset', 'length'} & args.keys():
+        if {'unlinked_after', 'observation_id', 'prompt_id', 'offset', 'length'} & args.keys():
             return read_subset(db, args)
         if (args and 'version' not in args or 'part_size' in args and 'part' not in args
+                or 'match_offset' in args and 'query' not in args and not args.get('opposing_only')
                 or 'evidence_id' in args and ('part' in args or 'query' in args or 'opposing_only' in args)
                 or ('query' in args or 'opposing_only' in args) and 'part' in args):
             raise ValueError('分段、检索或单条证据须固定 version 并分别读取。')
@@ -663,7 +863,16 @@ def process(db, op, args, question=None):
             latest.append(dict(row))
         result = dict(base_version=version, latest_sources=latest, recovery=recovery(db, version), **state_view(state, args))
         if state and not result.get('partial'):
-            result['comparison'] = measurements.compare(state)
+            result['comparison'] = comparison_view(db, state)
+            examples = []
+            for e in state['evidence'][-4:]:
+                quote = ' '.join(e['quote'].split())
+                if (e['url'] or not 0 < len(quote) <= 180 or re.search(r'[“”"]|\[E\d', quote)
+                        or measurements.legacy_anchor(e['locator']) or e['id'] in result['comparison']['needs_recheck']):
+                    continue
+                examples.append(f'“{quote}”[{e["id"]}]')
+            if examples:
+                result['citation_examples'] = examples
         return result
     if op != 'commit':
         raise ValueError('未知操作。')
@@ -674,6 +883,9 @@ def process(db, op, args, question=None):
             if oid not in self:
                 row = observation(db, oid)
                 if row:
+                    if re.search(r'\.pdf p\.\d+ chars ', row['locator'], re.I):
+                        layout = db.execute('SELECT text FROM source_layout WHERE id=?', (oid[1:],)).fetchone()
+                        row['layout_text'] = layout[0] if layout else None
                     self[oid] = row | {'request': row['url']}
             return super().get(oid)
     observations = Observations()
@@ -686,6 +898,7 @@ def process(db, op, args, question=None):
         if 'or empty quote' in str(exc):
             raise ValueError(str(exc).replace('or empty quote', '(non-empty quote required)')) from exc
         raise
+    previous = {e['id']: e for e in (state or {}).get('evidence', [])}
     for evidence in merged['evidence']:
         source = observations[evidence['observation_id']]
         if not re.fullmatch(r'E[1-9][0-9]*', evidence['id']):
@@ -694,7 +907,7 @@ def process(db, op, args, question=None):
             raise ValueError(evidence['id'] + ': 请提供主张和非空原文引文。')
         if (evidence['url'], evidence['locator']) != (source['url'], source['locator']):
             raise ValueError(evidence['id'] + ': url 和 locator 须与该来源返回值完全一致。')
-        if not contains_quote(source['content'], evidence['quote']):
+        if evidence != previous.get(evidence['id']) and not contains_quote(source['content'], evidence['quote']):
             raise ValueError(evidence['id'] + ': 引文不能截断数值或遗漏正负号，请复制完整数字及相邻原文。')
     if state:
         prior = opposing_ids(state)
@@ -718,28 +931,50 @@ def process(db, op, args, question=None):
         if merged['answer_status'] == 'ready' and report['missing_opposing']:
             raise ValueError('ready 草稿须回应全部已标反证：' + ','.join(report['missing_opposing']))
     db.execute('INSERT INTO versions(version,state) VALUES (?,?)', (version+1, research.text(merged)))
-    if isinstance(question, str) and question.strip():
-        q_clean = question.strip()
-        if not version:
-            db.execute('INSERT OR IGNORE INTO research_topic VALUES (1,?)',
-                       (q_clean if len(q_clean) <= 1500 else q_clean[:1499] + '…',))
-        else:
-            orig = db.execute('SELECT question FROM research_topic WHERE id=1').fetchone()
-            prev_rev = db.execute('SELECT text FROM topic_revisions ORDER BY id DESC LIMIT 1').fetchone()
-            q_rev = q_clean if len(q_clean) <= 600 else q_clean[:599] + '…'
-            if q_rev != (orig[0] if orig else None) and q_rev != (prev_rev[0] if prev_rev else None):
-                db.execute('INSERT INTO topic_revisions(version, text) VALUES (?,?)', (version+1, q_rev))
+    remember_revision(db, version+1, question)
     db.executemany('UPDATE source_links SET linked=? WHERE id=? AND linked IS NULL',
                    [(version+1, e['observation_id'][1:]) for e in merged['evidence']])
     db.execute('INSERT INTO checkpoints SELECT ?,COALESCE(MAX(id),0) FROM sources', (version+1,))
     return dict(committed=True, base_version=version+1, evidence_count=len(merged['evidence']))
 
 
+def remember_revision(db, version, question):
+    first = db.execute('SELECT text FROM user_prompts ORDER BY id LIMIT 1').fetchone()
+    latest = db.execute('SELECT id,text FROM user_prompts ORDER BY id DESC LIMIT 1').fetchone()
+    if isinstance(question, dict):
+        # The plugin may carry an ID across compaction. Never accept summary text
+        # or a pointer to a different (possibly superseded) user constraint.
+        if not latest or question != {'prompt_id': latest[0]}:
+            raise ValueError('压缩后用户问题记录已变化，请重新确认约束。')
+        question = latest[1]
+    current = question.strip() if isinstance(question, str) else ''
+    original = first[0].strip() if first else current
+    if version == 1 and original:
+        db.execute('INSERT OR IGNORE INTO research_topic VALUES (1,?)',
+                   (original if len(original) <= 1500 else original[:1499] + '…',))
+    if not current:
+        return
+    previous = db.execute('SELECT COALESCE(u.text,r.text) FROM topic_revisions r '
+                          'LEFT JOIN revision_prompts p ON p.revision_id=r.id '
+                          'LEFT JOIN user_prompts u ON u.id=p.prompt_id ORDER BY r.id DESC LIMIT 1').fetchone()
+    initial = db.execute('SELECT question FROM research_topic WHERE id=1').fetchone()
+    # On an upgraded database, the first captured prompt can itself be a
+    # revision. Only use its full text if it matches the stored topic preview.
+    preview = original if len(original) <= 1500 else original[:1499] + '…'
+    baseline = original if first and initial and initial[0] == preview else (initial[0] if initial else None)
+    if current == (previous[0].strip() if previous else baseline):
+        return
+    rev = db.execute('INSERT INTO topic_revisions(version, text) VALUES (?,?)',
+                     (version, current if len(current) <= 600 else current[:599] + '…'))
+    if latest and latest[1].strip() == current:
+        db.execute('INSERT INTO revision_prompts VALUES (?,?)', (rev.lastrowid, latest[0]))
+
+
 def handle(request):
     if request['op'] in ('schema', 'bootstrap'):
         schema = ichnia().definition()['function']['parameters']
         unbound_schema = dict(type='string', minLength=1, maxLength=200,
-                              description='可选：当含数字引文无法可靠绑定 measurement 时，简述原因（如跨栏、缺单位、表头不明），并同步写入 next_checks。不能与 measurement 同用。')
+                              description='含数字的结果无法可靠绑定时说明原因，同时在 next_checks 写带对应编号的任务，如 [E1] 核对表头单位。不能与 measurement 同用。')
         role_schema = dict(type='string', enum=['primary_study', 'review_citation', 'duplicate_report', 'unspecified'],
                            description='可选：区分原始实验研究 primary_study、综述转引 review_citation、疑似重复报告 duplicate_report 或未确认 unspecified。')
         for op in ('add', 'update'):
@@ -766,7 +1001,7 @@ def handle(request):
     db.execute('PRAGMA synchronous=NORMAL')
     try:
         with db:
-            return process(db, request['op'], request['args'], request.get('question'))
+            return process(db, request['op'], request['args'], request.get('question'), request.get('prompt'))
     finally:
         db.close()
 

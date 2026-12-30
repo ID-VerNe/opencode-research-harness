@@ -22,12 +22,20 @@ opencode "D:\projects\科研专用harness\ResearchLab"
 
 - `/research-check`：程序核对引用。展开 `research_recall` 的 `last_answer_check` 查看原始报告。
 - `/research-review`：先做文字核对，通过后用当前模型和档位额外调用一次。只发送原问题、回答 C0、同版本合格草稿 C1（若有）、证据和限制等复核材料，不带旧对话，关闭工具。输入包超过 16,000 字符则停下，输出上限 4,096 token。`last_answer_review` 的 `verdict` 针对 C0；`selected_text` 是被选候选的原文，只作参考。无法解析时不选。复查没有另找独立来源，`verification_passed` 保持 false。普通 `/research` 不执行此额外请求。
-- `/research-review-deep`：耗时较高，仅手动选用。最多 3 轮审查和 3 次按反馈重答（C1–C3），再从 C0 和合格重答里选择，选择格式错误可重试一次。每次同一模型和档位、隔离输入、无工具，最多 8 次额外调用，每次最多 16,000 字符、4,096 输出 token。文字核验不通过或漏掉已标反证的重答不入选并记录 `reject_reason`。`rounds` 记录每轮受检对象，`last_checked_id` 标明最后受检候选，`unchecked_candidates` 显式列出未经模型自检的候选（如 C3），`candidate_audits` 为选择器提供全部候选的程序核对提示；每轮进度写入 `review_journal`，中断后同命令 ID 可断点续跑。`fallback:true` 表示保留原回答或最近可用重答。模型或隔离失败时不选。复查结果仅供参考，不覆盖原答。
+- `/research-review-deep`：耗时较高，仅手动选用。最多 3 轮审查和 3 次按反馈重答（C1–C3），再从合格候选里选择，选择格式错误可重试一次。每次隔离输入、关闭工具，最多 16,000 字符、4,096 输出 token。相同命令 ID、版本及原答可恢复已保存的进度；`review_journal` 在每次生成前预留额度，丢失回复也占用额度。`calls` 为本次调用数，`cumulative_calls` 为该命令累计预留数，上限 8。重新输入一条命令会产生新 ID，受检对象也可能改变。
+
+深度复查中，漏掉已标反证的原答可作为重答起点，不能入选。重答的引文检查不通过或漏掉已标反证时，`rounds` 记录 `reject_reason`。`eligible_candidates` 是可选集合，`candidate_audits` 列出各自的引文、数字及反证检查结果。`verdict` 只针对 `last_checked_id`。首次选择若选中尚无有效自检的候选（常见于 C3），且还有额度，就用剩余的一次请求独立复核该答案，结果记在 `selection_check`。这次复核看不到选择理由和其他候选；若明确返回 `unsupported`，不推荐该答案，不再重答。两次选择已用满额度时不会额外复核。
+
+`unsupported_candidates` 列出曾被明确判为 `unsupported` 的候选，后续选择和兜底均不能推荐。`unchecked_candidates` 列出缺少有效模型自检的候选。选择器可提名未审候选，但若选后仍无有效自检（格式不符、预算用尽或回复丢失），返回 `unavailable`，不推荐该候选。选择格式两次失败时，只能退回已复查的合格候选。`fallback: true` 表示采用兜底处理，可能没有合格答案。复查不会覆盖原答，`verification_passed` 始终为 false。
+
+`interpretation` 将统计转述提示与引文匹配分开。深度复查排除 `error_type_conflicts` 非空的候选：例如，同一行只引 [E1]，E1 已绑定作者报告的 SD，转述却明确写成误差为标准误。该规则仅识别部分肯定句，跳过引号中的原文、部分否定句和疑问句。`condition_not_named` 表示没有逐字找到条件，`strong_claim_lines` 标出可能的因果或外推论断，均须人工阅读上下文。即使这些列表为空，仍需核对统计解释及实验设计。
+
+深度复查识别到“直接引文”“整行原文”等明确要求时，重答要保留原答中已核对的完整引文和对应编号。可换用中英文双引号或折叠空白。截短、删去或改配编号的重答会被拒绝，`missing_required_quotes` 标出缺失项。原答没有引文时至少补一条。程序只识别部分措辞，仍需人工核对引文是否切题。普通回答被要求直接引用却只给了编号时，也会触发已有的一次纠正机会。
 
 ### 怎样读检查结果
 
 - `[E1]` 表示已提交的证据；`O1` 是工具保存的一段来源。多条证据分开写，如 `[E1][E2]`。检查会核对编号、证据绑定的来源位置、URL 和保存的原文。
-- 直接引文用 `“连续原文”[E1]` 或 `"连续原文"[E1]`。引文必须是该条证据 `quote` 的连续片段，匹配时合并空白。普通转述不加双引号。检索片段的编号会单列在 `snippet_ids`。
+- 直接引文用 `“连续原文”[E1]` 或 `"连续原文"[E1]`。引文必须是该条证据 `quote` 的连续片段，匹配时合并空白。最新完整回读的 `citation_examples` 最多展示最近 4 条本地短引文的写法；`quoted_ids` 是回答中实际匹配的直接引文编号，重复引用同一编号只列一次。普通转述不加双引号。检索片段的编号会单列在 `snippet_ids`。
 - PDF 引文推荐一行 `p.3 “连续原文”[E1]`。一行只有一个证据编号和一个 `p.N` 或 `第N页` 时检查物理页。数字引文检查常见截断，例如不能从 `13%` 截取 `3%`。多来源同一行、印刷页码、图表布局、文中另写的 URL 和推论仍需人工复核。
 - `matched` 限于程序识别的标注，`matched_quotes: 0` 表示未匹配到直接引文。`unlinked_quotes` 统计未绑定编号的双引号文字。`issues` 列出明确问题。`review_flags` 提示额外数字、强因果措辞、未引用的反证或草稿编号变化，可能误报或漏报。
 - `positions` 最多列 20 条本地证据，按提交时的完整 quote 定位。`first_span` 是 PDF 本页指定提取视图或文本文件中的首个字符区间，从 1 开始，含两端；`matches` 在当前 O 片段中统计非重叠出现次数。重复出现或 `wide_gap:true` 时人工看原页。版面视图中跨过连续 4 个以上空白的记录可能跨栏，保留普通引文即可。
@@ -44,8 +52,8 @@ opencode "D:\projects\科研专用harness\ResearchLab"
 ```
 
 - `research_paper`：`folder` 列一层目录，默认 20 项，用 `limit` 和 `offset` 分页。`file` 读取材料，每次最多 6,000 字符。PDF 物理页码从 1 开始，先按 `next_offset` 续读同页；有 `next_page` 后换页并把偏移归零。跨页引文按来源拆开保存。`markdown` 列出 PDF 同名目录中最多 5 个 MD 路径，需另读，不能当作 PDF 页码依据。拒绝链接和目录联接。扫描件需先 OCR，表格和双栏需比对原版。
-- `research_know`：接入 `paper-tools/know` 的零 LLM、离线本地知识库检索与段落锚点回读工具（数据存 `ResearchLab/.know/index.sqlite`，也可用 `KNOW_DB` 指定已有知识库）。双击 `启动科研模式.cmd` 时会自动增量同步 `papers/` 中的 PDF/MD/TXT 与 `doi_map.json`（优先索引配套 OCR Markdown）。支持 `search`（FTS5 + 2 字中文 LIKE 检索全库 claims 与段落）、`read_anchor`（按 `cite://<paper_id>/<p8位锚点>` 精确回读段落并自动记录为可引用的 `O` 编号来源）、`verify_quote`（针对本地全文自动核对草稿主张或引文）、`paper`、`validate`、`sync` 与 `flag`（只标不删）。
-- `research_prep`：给 `research` 智能体直接调用的受控预处理与建库工具（不开放通用 `shell`）。支持 `status`（检查 `paper-tools`/OCR/LLM 就绪状态与未配 MD 的 PDF 数，不输出密钥）、`sync`（零 LLM 离线增量同步至 `.know/index.sqlite`）以及 `prep`（对 `papers/` 内指定子目录运行 `paper-tools/paper-prep` 的 `ocr → match → verify → report → bibtex → rename` 流水线并自动同步索引；用户要求“不联网/离线”时程序自动拦截 `action="prep"`，仅允许 `status` 与 `sync`）。
+- `research_know`：本地离线检索，无模型调用。双击启动脚本时自动增量同步 `papers/` 到 `.know/index.sqlite`（可用 `KNOW_DB` 指定路径），优先索引配套 OCR Markdown。旧索引提示 `needs_sync` 时先运行 `sync`；首次升级会重新提取，保留上标、空白与 PDF 版面。`doi_map.json` 按文章目录匹配。`search` 用 FTS5 和中文 LIKE 查找段落及预提取的 claim；`read_anchor` 按 `cite://<paper_id>/<p8位锚点>` 回读，核对文件摘要，只把目标段 `content` 存为 O 来源。邻段 `context_only` 和 claim 仅供定位。锚点重复时按路径和页码重读。`verify_quote` 的 `matched` 仅表示索引段落有连续匹配（合并空白）；相似文句最多为 `partial`，均不产生 O 来源。另有 `paper`、`validate` 和 `flag`（只标不删）。
+- `research_prep`：默认可用 `status` 查看预处理就绪情况、`sync` 离线同步整个 `papers/`。`prep` 可调用外部服务、上传内容或重命名文件，需用户当轮单独一行写 `允许联网预处理 目录 步骤`，步骤为 `ocr`、`match`、`verify`、`report`、`bibtex`、`rename` 或 `all`。目录用相对于 `papers/` 的子目录名，根目录写 `papers/`。如需 `--llm-verify` 或 `--dry-run`，按此顺序把所选参数附在同一行。`--dry-run` 只适用于重命名预览，不能确保其他步骤离线。含离线要求时阻止 `prep`。私有论文请只用 `status`、`sync`。
 - `websearch`：沿用 OpenCode 已配置的搜索服务。最多保留前 12 条结果，每条最多 1,500 字符。搜索摘要仅供定位；把原论文放到 `papers/` 再核实全文。
 - `commit_research_state`：调用 [Ichnia 的增量合并](../Ichnia/harness/recipe/web_search/agent/state_delta.py) 和 [校验器](../Ichnia/harness/recipe/web_search/agent/research_state.py)。检查版本、引用关系、连续引文、URL 与来源位置。草稿含 `[E编号]` 时也检查其引用。校验失败保留旧版。以 `committed: true` 和后续回读为准，模型仍可能跳过提交。
 - `research_recall`：默认回读最新状态和最多 30 条近期来源索引。`observation_id`、`version`、`check_last_answer`、`review_last_answer` 单独使用。提交要求本轮有与 `base_version` 一致的最新回读。历史快照、单条来源、压缩索引或复核报告都不能授权提交。
@@ -66,9 +74,17 @@ opencode "D:\projects\科研专用harness\ResearchLab"
 
 ## 统计核对的范围
 
+`research_paper` 对部分有明确标签的均值、中位数、EF 和 Markdown 表格提供最多 3 条 `field_hints`。每条提示先通过本地字段校验，仍须对照本条 `content` 和研究问题决定是否引用。提示不创建 E 编号，也不会推断研究角色。
+
+普通 PDF 读取有时会把上标压成 `10-13 M`。`superscripts` 仅记录同次读取的普通文本及版面唯一匹配、字号缩小且基线抬高、后接摩尔浓度单位的连续字形。分开绘制的正负号与指数数字还要核对基线、字号和间距。`offset` 从本条 O 的开头按字符计数，从 0 开始。保留 `quote` 中的原样文字，用提示中的上标形式填写 `measurement.value`。缺少字形依据时不推断。此功能使用固定版本 pypdf 的版面接口，字体、旋转、分散绘制的字符等可能无法识别。
+
+Markdown 的 `inline_powers` 最多提示 3 处行内公式及其紧邻的摩尔浓度单位。例如 `\( 10 ^ { - 17 } \) M`、`$2.60 \times 10^{-9}$ M`，`value` 保留开闭定界符、空格、符号与数字，`unit` 填 `M`。不能截短上标、去掉公式定界符或省略单位。指标和实验条件仍须来自同条引文。两种文件分别存证。
+
+部分带上标依据或行内公式的 LOD、LOQ 短句也有 `field_hints`。例如 `LOD $10^{-9}$ M in serum.` 的 `condition` 可填 `serum`。提示只摘录紧随单位的条件，分析物、基质或方法须按上下文另行确认。`companion_notation_differences` 提示配套文件的数值写法不同、精度和其他已记录字段一致；单位、有效末位或其他字段不同仍需回查。
+
 `research_paper` 的 `layout:true` 使用 PDF 版面提取，页码相同，字符偏移和普通视图互不通用。请从 offset 0 开始，对照普通视图和原页逐项看表头、单位、图注、脚注。双栏、扫描件、旋转文字和断表仍可能错序。PDF 与配套 MD 的差异请分别留证，记入 conflicts。
 
-含数值的数据可在 evidence 中附加 `measurement`（支持单行、非 layout 连续双行正文，或配合 `table_header` 绑定 Markdown 表格单元格），如原文 `Group A signal mean 3.20 ± 0.12 mM (SD) n=24 95% CI [3.1, 3.3]`：
+含数值的数据可在 evidence 中附加 `measurement`。程序接受单行或同栏连续 2–4 行正文，要求折行前一行有足够文字且无句末标点，不跨宽空白、空行或明显的图注脚注边界。普通 PDF 提取还要与同次读取保存的版面核对。Markdown 表格须由 `research_paper` 取得同一条 O 来源中的完整表头、分隔行及唯一数据行，`quote` 复制整行数据，`table_header` 复制整行表头，`condition` 用该行的条件原文。表头与单元格单位冲突时保留为待查项。例如正文 `Group A signal mean 3.20 ± 0.12 mM (SD) n=24 95% CI [3.1, 3.3]`：
 
 ```json
 {"origin":"reported","condition":"Group A","metric":"signal","statistic":"mean","value":"3.20","unit":"mM","error":"0.12","error_type":"SD","n":"24","level":"95","low":"3.1","high":"3.3"}
@@ -76,21 +92,33 @@ opencode "D:\projects\科研专用harness\ResearchLab"
 
 各字段照录字符串，保留科学计数法（如 `1.2 × 10⁻¹³`、`3.4 × 10^7`）。无量纲指标（如 EF、R²）`unit` 填 `dimensionless`；范围值填 `range_low`/`range_high`；不等号填 `comparator`；按原文可附加 `analyte`、`matrix`、`method`、`concentration`、`control`、`replicate_type`（未明写填 `unspecified`）。作者报告填 `observed`，SD 与 SE 分开，未定义 ± 填 `unknown`。`2/3` 自算百分比用 `inference`、`origin=calculated_percent`；模型推断值标 `origin=inferred` 与 `inference`（不计入已绑定报告数）。无法可靠绑定的数字引文保留普通引文并填 `unbound_reason`（与 `measurement` 互斥）及待查项。可用 `study_role` 区分 `primary_study`、`review_citation`、`duplicate_report`、`unspecified`。`comparison` 提供有出处的跨论文比较矩阵 `matrix`、同源/DOI 提示、PDF 与配套 MD 分歧 `companion_disagreements`、不同基质 `non_comparable_matrices` 与单位差异 `unit_mismatches`。`missing_opposing` 是未引的已标反证；ready 草稿须引用全部已标反证。条件是否等价、分析物和基质是否可比、研究是否独立、因果关系及证伪均需人核实。程序只能查已收录的反证。
 
+裸写 `10-13` 或 `10−15` 可能是范围、减法或上标丢失，不能直接按指数绑定。保留有乘号的 `1.2 × 10-13`、明确上标、LaTeX 与 HTML 上标；原文明示范围时 `value` 照录两个端点及连接符。近似符号也要写入 `comparator`，`ng / mL` 不得截成 `ng`。新增或修改含 `unbound_reason` 的证据时，在 `next_checks` 中写明编号和动作，如 `[E3] 核对表头单位`。其他证据的任务不能替代。历史缺项不会自动补写。
+
+`comparison.needs_recheck` 列出按当前规则无法复核的历史绑定，旧快照仍保留，比较时排除。`comparison_gaps` 提醒检查方法、单位、对照或误差类型等缺失或不同的字段。跨文件矩阵逐行列 `observation_id` 和 `not_recorded`，后者只说明本条记录未填写或未定义，须核实字段是否适用及原文是否另有说明。`reported_field_counts` 按作者报告值统计字段覆盖；`opposing_records` 统计反证条数，`opposing_documents` 按路径、配套文件或 URL 分组。不能据此推断独立实验数。矩阵最多显示 40 行，注意 `matrix_total` 和 `matrix_truncated`，上述计数覆盖全部记录。
+
 `shared_doi_groups` 提示已提交的 quote 或 URL 中重复出现的 DOI，可能只是共同引用了背景论文。未匹配到 DOI 也不能证明独立。撤回反证标记、更换反证原文或来源须同步在 `investigated.add` 的 `outcome` 中注明 `[E编号]` 和理由；程序仅检查记录存在，理由是否充分须人工判断。要区分“未找到符合条件的数据”“已有不支持假设的结果”和“预先定义的假设在给定条件下被证伪”。
+
+`matching_reports` 列出不同文档中已填测量字段相同、数值和精度一致的作者报告编号。优先核对是否为综述转引或同一批样本。相同结果也可能来自独立实验，字段缺失、条件措辞不同可能漏报。`primary_study_documents` 只统计标记为原始研究的文档数。
 
 ## 长会话与检查点
 
-模型可自行提交。累计 4 次有效来源调用后提醒，6 次或来源 JSON 达 24,000 字符时暂停采集，缺回读时只留回读，已回读时只留提交。恢复时如有 6 条以上新增来源也可回读原片段。成功提交后只留回读，单独回读后才折叠发送给模型的长来源，原记录仍在。每个可见研究轮最多按 36 条工具结果、6 次明确拒绝控制后续工具；同批调用可能超出，压缩或新输入可重置计数。插件不能强制作答模型一定发出提交。明确要求不提交时可只读。
+普通研究轮保持工具说明和历史消息稳定，在执行时检查。已有 4 次来源采集、28 条工具结果或估算上下文达到 90,000 字符时，后续采集会提醒。达到 6 次来源采集、24,000 字符来源回执、回读发现至少 6 条新增来源，或上下文达到 120,000 字符且有未提交来源时，暂停 `research_paper` 和 `read_anchor`，先提交再单独回读。每轮按 36 条完成的工具结果、连续提交期间 6 次明确拒绝限制后续研究工具。同批调用可能超出，压缩或新输入可重置计数。明确要求不提交时可只读。字符估算与模型 token 窗口不同。
 
-OpenCode 完成压缩后，插件从本会话的数据库加载进度、关键证据、反证、冲突和待查索引。`since_commit` 表示上次提交后新增的来源数，旧版本无法确定时为 null。索引会省略长内容；模型仍需调用 `research_recall({})`。快照超过 10,000 字符时返回 `partial: true`，用 `{"version":2,"part":1}` 等按 `parts` 取齐同一版本并顺序连接 `state_json`。不要把摘要当成论文原文。
+OpenCode 完成压缩后，插件从本会话的数据库加载进度、关键证据、反证、冲突和待查索引。`since_commit` 表示上次提交后新增的来源数，旧版本无法确定时为 null。索引会省略长内容；模型仍需调用 `research_recall({})`。快照超过 10,000 字符时返回 `partial: true`。要继续提交，先取最新索引，再用 `{"version":2,"part":1}` 等逐次单独读完同一版的所有分段，按序连接 `state_json`。调整 `part_size` 时从第 1 段重新开始。若压缩或回执被裁剪，先重取最新索引。超大快照可能用尽当轮 36 次工具额度。
+
+最新索引的 `read_budget` 显示剩余工具次数、建议的 `part_size`（默认 10,000 字符，最多 16,000）和估算次数。提交前按当前快照大小估算读完、提交、取新索引及读完新版本的成本；提交后 `confirming=true` 只算剩余分段。`fits=false` 时建议先只读检索；新材料、版本增长和重试仍会占用额度。若上一条研究助手记录含完整用量，插件另按输入加缓存读写计数，160,000 token 提醒，达到 196,608 且有待提交来源时暂停采集。压缩后重新计数；窗口大小和自动压缩仍由 OpenCode 管理。
 
 模型停止时，若发现未提交的新读取、缺回读、缺编号或明确误引，插件最多再请求一次纠正。首答可能已经显示，请看完更正和检查结果。纠正会增加本轮模型调用，无法保证模型一定修正或提交。提前排队下一条消息可能跳过空闲回调；连续步骤发现前一条终答仍有问题时会尝试补充提示，不自动重答。建议等待本轮结束后再复核。
 
-回读中的 `recovery.original_question` 在首次成功提交时从可见首个研究提问中保留最多 1,500 字符，`recovery.user_revisions` 保留最近 5 条后续用户约束修订；已压缩或旧库可能为空。`tracked_from` 是开始跟踪的来源号；`unlinked_count` 统计从该编号起从未进入证据表的来源，包括不相关的阅读，提交其他材料不会清零。`research_recall({"unlinked_after":0})` 每次列 10 条，按 `next_after` 继续。用 `{"observation_id":"O1","offset":0,"length":1000}` 分段重取被裁剪的来源，偏移相对 O1。`{"version":2,"evidence_id":"E3"}` 只取单条证据，`{"version":2,"query":"miRNA-21"}` 或 `{"version":2,"opposing_only":true}` 按关键词或反证筛选。完整快照截断可固定 `part_size:1000`，从 part=1 重取。以上局部回读与检索均不能授权提交。
+检查结果中的 `unlinked_quotes` 是没有紧跟证据编号的双引号文字总数。提示最多列出前 4 处右引号所在的行号和全文引文序号，按回答原始文本计算，屏幕自动换行不算新行。遇到这类问题时，保留已匹配的原文和编号；真正的直接引文从 `citation_examples` 复制并核对来源，转述和术语去掉双引号，仍标明依据。即使全部数字已绑定，终答也可能因这一项返回 `issues`。
+
+`recovery.original_question` 预览最多 1,500 字符；`user_revisions` 预览最近 5 条已提交的修订，每条最多 600 字符。能关联完整问题时会给出 `prompt_id`，去重使用全文。首次提交前也能用 `research_recall({"prompt_id":1,"offset":0,"length":1500})` 读取已记录的用户提问，从 `first_prompt_id` 到 `latest_prompt_id` 按序核对，长问题按 `next_offset` 继续。研究工具执行时和压缩前，记录当时可见、有消息 ID 的最新用户提问。旧库、两次记录间未触发工具的提问及已裁剪内容可能缺失。压缩后若原指令要求不提交或没有提问记录，等待新的用户指示；联网预处理须重新授权。
+
+`tracked_from` 是开始跟踪的来源号；`unlinked_count` 统计从该编号起从未进入证据表的来源，包括不相关的阅读，提交其他材料不会清零。`research_recall({"unlinked_after":0})` 每次列 10 条，按 `next_after` 继续。用 `{"observation_id":"O1","offset":0,"length":1000}` 分段重取被裁剪的来源。`{"version":2,"evidence_id":"E3"}` 只取单条证据，`{"version":2,"query":"miRNA-21"}` 或 `{"version":2,"opposing_only":true}` 每次取 15 条，保持版本和检索条件不变，将 `next_match_offset` 传给 `match_offset` 续查。以上局部回读不授权提交。
 
 ## 数据与使用范围
 
-`.research/<会话 ID>.sqlite3` 以明文保存材料片段、首个研究提问摘要（最多 800 字符）和各版状态，独立于 OpenCode 会话记录。请勿在提问中包含凭据。删会话不会删除这些库；需要清理时先关闭相关会话，再删除相应数据库。分享项目时请排除 `.research/` 和私有论文。
+`.research/<会话 ID>.sqlite3` 以明文保存材料片段、普通 PDF 对应页的版面文本、采集到的完整用户问题、各版状态和深度复查进度；`.know/` 存放跨会话共用的全文索引。请勿在提问中包含凭据。删 OpenCode 会话不会删除这些库。分享项目时请排除 `.research/`、`.know/`、SQLite 附属文件和私有论文。
 
 模型沿用当前 OpenCode 的选择。插件在当前可见用户消息含“不联网”“禁止联网”“不要联网”“离线”或“仅看附件”时隐藏 `websearch`。这只影响本轮工具列表，不提供网络隔离。远程模型会收到工具读出的文本。使用私有材料前请确认模型和数据策略，每轮写明不联网。公开联网验证请另开会话，查询词会交给现有检索服务。
 
@@ -110,4 +138,8 @@ uv run --no-config --offline --no-project --python 3.12 --with-requirements requ
 node --test test_plugin.mjs
 ```
 
-测试大状态回读和提交性能时，把 Python 命令末尾的 `test_bridge.py -v` 换为 `benchmark_local.py`。它只在临时库生成虚构数据，不读私有论文或原有研究库。真实模型验收另用 `validate_local.py`，参数和本机归档说明见 [验证记录](VALIDATION.md)。如需强制重新加载插件，在 OpenCode 中执行 `/reload`。
+测试大状态回读和提交性能时，把 Python 命令末尾的 `test_bridge.py -v` 换为 `benchmark_local.py`；加 `--startup` 单测两种进程启动路径的 Markdown 读取耗时。列目录和读 MD/TXT 与回读一样使用基础解释器，PDF 和提交仍需离线 uv。基准只在临时库生成虚构数据，不读私有论文或原有研究库。真实模型验收另用 `validate_local.py`，参数和本机归档说明见 [验证记录](VALIDATION.md)。如需强制重新加载插件，在 OpenCode 中执行 `/reload`。
+
+`benchmark_local.py --duplicates` 在临时库中对比 5,000 个来源的查重耗时。Node 测试会终止并重启专用插件测试进程，模拟 OpenCode 的历史记录与模型输出，不会终止正在使用的 OpenCode。
+
+本地模型验收一次选一个场景：`--four-synth` 分两轮读四篇虚构材料；`--compact` 在临时项目降低压缩阈值并重启两次；`--resume` 保留项目默认阈值，三次独立启动，核对修订全文、第一版查询及第二版反证；`--deep` 复查虚构统计回答；`--deep-loss` 丢弃首个真实复查回复，在同一进程按原命令 ID 续跑并核对预算。以上均会调用本地模型。`--two-papers` 和 `--three-papers` 使用真实私有材料，须先核对指定本地路由、使用范围及存档说明。后者首批仅暴露两篇 PDF，第二批追加第三篇 PDF 和第一篇的配套 Markdown。各轮应分别查看快照的 `bound_by_origin`、旧证据保留数和终答的 `status`、`issues`、`flags`。重启成功不能证明发生过自动压缩。

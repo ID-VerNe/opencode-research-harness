@@ -14,18 +14,24 @@ SCHEMA = dict(type='object', additionalProperties=False,
               description='可选：用于原文单行、连续多行正文（最多4行）或带表头的 Markdown 表格单元格。照录数值字符串、科学计数法和单位。无量纲指标（如 EF、R²、AUC、F1、p 值）unit 填 dimensionless；比例计算标 calculated_percent；模型推断标 inferred。通用分层可用 subject/context/setting，实验化学亦可用 analyte/matrix/concentration。',
               required=['condition', 'metric', 'value', 'unit', 'origin'],
               properties={k: dict(type='string', minLength=1, maxLength=100) for k in FIELDS} | {
-                  'table_header': dict(type='string', minLength=1, maxLength=300),
+                  'table_header': dict(type='string', minLength=1, maxLength=300,
+                                       description='同一来源中含竖线的完整表头。quote 只复制整条数据行；condition 照录一个条件单元格，metric 填列名，unit 单独填写。'),
                   'origin': dict(enum=['reported', 'calculated_percent', 'inferred'], type='string'),
                   'statistic': dict(enum=['mean', 'median', 'IQR', 'p_value', 'HR', 'OR', 'RR', 'AUC', 'R2', 'r'], type='string'),
                   'error_type': dict(enum=['SD', 'SE', 'unknown'], type='string'),
                   'comparator': dict(enum=['<', '<=', '>', '>=', '~', '≈'], type='string'),
-                  'replicate_type': dict(enum=['independent', 'technical', 'biological', 'unspecified'], type='string')})
+                   'replicate_type': dict(enum=['independent', 'technical', 'biological', 'unspecified'], type='string')})
+SCHEMA['properties']['condition']['description'] = '逐字复制实验组或材料名；表格取一个条件单元格。不要包含指标、结果或样本量。'
+SCHEMA['properties']['metric']['description'] = '逐字复制原文中的指标名称，勿翻译或自造缩写。均值、误差、单位另填。'
+SCHEMA['properties']['n']['description'] = '仅填写 n= 之后的正整数字符串，不带 n=。'
 
 SUPERSCRIPTS = str.maketrans('⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺', '0123456789-+')
-SCI_EXP = r'(?:[Ee][+−-]?\d{1,3}|(?:\s*(?:×|x|\*|\\times)\s*)?10(?:\s*\^\s*\{?[+−-]?\d{1,3}\}?|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]{1,4}|[+−-]\d{1,3}))'
+MULTIPLY = r'(?:[×✕x*·⋅]|\\times)'
 NUM = r'[+−-]?(?:(?:\d+(?:\.\d+)?|\.\d+)(?:[Ee][+−-]?\d{1,3})?)'
-SCI_NUM = (r'[+−-]?(?:(?:\d+(?:\.\d+)?|\.\d+)(?:\s*(?:[Ee][+−-]?\d{1,3}|(?:×|x|\*|\\times)\s*10(?:\s*\^\s*\{?[+−-]?\d{1,3}\}?|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]{1,4})))?'
-           r'|10(?:\s*\^\s*\{?[+−-]?\d{1,3}\}?|[⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]{1,4}))')
+# A space may separate the numerator from the rest of a compound unit.
+# This applies both to the quoted span in the source and the value inside it.
+TOKEN_END = (r'(?![a-zA-Z0-9/·⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹^-]|[.,]\d|\s+[/·⋅]|'
+             r'\s+[a-zA-Zµμ]+(?:⁻|\^?[-−]\d))')
 
 LABELS = {'mean': r'\bmean\b|均值|平均值', 'median': r'\bmedian\b|中位数',
           'SD': r'\b(?:SD|standard deviation)\b|标准差',
@@ -59,31 +65,49 @@ def labels(text):
     return {k for k, pattern in LABELS.items() if re.search(pattern, text, re.I)}
 
 
+def quote_pattern(excerpt):
+    # Whitespace may be folded, but do not cut off a sign, decimal or exponent.
+    left = ''
+    if excerpt[0].isdigit() or re.match(r'[+−⁻⁺-][\d⁰¹²³⁴⁵⁶⁷⁸⁹]', excerpt):
+        left = (r'(?<![\d+−⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹^-])(?<!\d[.,])(?<!\d[eE])'
+                r'(?<!\^ )(?<!\^\{)(?<!\^ \{)(?<!<sup>)(?<!<sup> )(?<![+−-] )(?<!\^\{ )(?<!\^ \{ )')
+    if excerpt.startswith('10'):
+        # All callers fold whitespace. Do not drop the mantissa from e.g. 1.2 × 10^-8.
+        # A letter x in words such as "matrix 10%" is not a multiplication sign.
+        left += r'(?<![×✕*·⋅])(?<![×✕*·⋅] )(?<!\\times)(?<!\\times )(?<!\dx)(?<!\dx )(?<!\d x)(?<!\d x )'
+    right = (rf'(?!\d|[.,]\d|[+−-] ?\d|[eE][+−-]?\d|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]|\s*\^|<sup>|\s*{MULTIPLY}\s*10)'
+             if excerpt[-1].isdigit() else r'(?! ?\d)' if re.search(r'\d[+−-]$', excerpt) else '')
+    return re.compile(left + re.escape(excerpt) + right)
+
+
 def number(s):
     s_norm = ' '.join(s.strip().split())
-    # Allow optional LaTeX inline $...$ wrapper when copied verbatim from companion Markdown.
+    # Support paired inline math delimiters. The source matcher still requires
+    # the original value and precision, including the copied delimiters.
     s_core = s_norm[1:-1].strip() if len(s_norm) >= 2 and s_norm[0] == '$' and s_norm[-1] == '$' else s_norm
+    if s_norm.startswith(r'\(') and s_norm.endswith(r'\)'):
+        s_core = s_norm[2:-2].strip()
     if re.fullmatch(NUM, s_core):
         return Decimal(s_core.replace('−', '-'))
     # Match a × 10^b or bare 10^b across ASCII, Unicode superscripts, pypdf plain-text (10-13 / 10−13),
     # LaTeX (\times 10^{-13}), and HTML (10<sup>-13</sup>).
-    exp_pat = r'(?:\s*\^\s*\{?([+−-]?\d{1,3})\}?|([⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺]{1,4})|<sup>\s*([+−-]?\d{1,3})\s*</sup>|\s*([+−-]\d{1,3}))'
-    mul_pat = r'(?:×|✕|x|\*|·|⋅|\\times)'
-    m = re.fullmatch(rf'([+−-]?(?:\d+(?:\.\d+)?|\.\d+))\s*{mul_pat}\s*10{exp_pat}', s_core)
+    exp_pat = r'(?:\s*\^\s*(?:\{\s*[+−-]?\s*\d{1,3}\s*\}|[+−-]?\d{1,3})|[⁻⁺]?[⁰¹²³⁴⁵⁶⁷⁸⁹]{1,3}|<sup>\s*[+−-]?\d{1,3}\s*</sup>|[+−-]\d{1,3})'
+    m = re.fullmatch(rf'([+−-]?(?:\d+(?:\.\d+)?|\.\d+))\s*{MULTIPLY}\s*10({exp_pat})', s_core)
     if m:
-        mantissa = Decimal(m[1].replace('−', '-'))
-        raw_exp = m[2] or (m[3].translate(SUPERSCRIPTS) if m[3] else None) or m[4] or m[5]
-        return mantissa * (Decimal(10) ** int(raw_exp.replace('−', '-')))
-    m = re.fullmatch(rf'([+−-]?)10{exp_pat}', s_core)
-    if m:
-        sign = -1 if m[1] in ('-', '−') else 1
-        raw_exp = m[2] or (m[3].translate(SUPERSCRIPTS) if m[3] else None) or m[4] or m[5]
-        return Decimal(sign) * (Decimal(10) ** int(raw_exp.replace('−', '-')))
-    raise ValueError('请照录十进制数字或科学计数法（如 3.20、1.2e-13、1.2 × 10⁻¹³、1.2 × 10-13、10^-15）。')
+        mantissa = m[1]
+    else:
+        m = re.fullmatch(rf'([+−-]?)10({exp_pat})', s_core)
+        if not m:
+            raise ValueError('请照录十进制数字或科学计数法（如 3.20、1.2e-13、1.2 × 10⁻¹³、1.2 × 10-13、10^-15）。')
+        if m[2][0] in '+−-':
+            raise ValueError('裸写 10-13 等无法区分范围、减法和科学计数法；请用明确上标的来源或填 unbound_reason。')
+        mantissa = m[1] + '1'
+    exponent = re.sub(r'</?sup>|[\s^{}]', '', m[2]).translate(SUPERSCRIPTS)
+    return Decimal((mantissa + 'E' + exponent).replace('−', '-'))
 
 
 def literal(s):
-    return r'(?<![A-Za-z0-9_])' + re.escape(s) + r'(?![A-Za-z0-9_])'
+    return r'(?<![A-Za-z0-9_])' + re.escape(' '.join(s.split())) + r'(?![A-Za-z0-9_])'
 
 
 def split_pipe_row(line):
@@ -103,48 +127,67 @@ def match_table_cell(source, quote, header, metric):
     q_norm = ' '.join(quote.split())
     h_indices = [i for i, line in enumerate(lines) if ' '.join(line.split()) == h_norm]
     r_indices = [i for i, line in enumerate(lines) if ' '.join(line.split()) == q_norm]
-    pair = None
-    for hi in h_indices:
-        for ri in r_indices:
-            if hi < ri and all('|' in lines[k] for k in range(hi + 1, ri)):
-                pair = (hi, ri)
-                break
-        if pair:
-            break
-    if not pair:
-        raise ValueError('table_header 须位于同一来源的连续表格上方，且数据行须逐行精确匹配。')
-    h_cells = split_pipe_row(lines[pair[0]])
-    r_cells = split_pipe_row(lines[pair[1]])
-    if len(h_cells) < 2 or len(h_cells) != len(r_cells):
-        raise ValueError('表头与数据行列数不一致，无法安全绑定单元格。')
+    if len(r_indices) != 1 or not h_indices or not re.search(r'\.md chars \d+-\d+$', source['locator'], re.I):
+        raise ValueError('table_header 仅支持同一 Markdown 来源中唯一的数据行。')
+    ri = r_indices[0]
+    hi = max((i for i in h_indices if i < ri), default=-1)
+    if hi < 0 or ri < hi + 2:
+        raise ValueError('table_header 须位于数据行和分隔行上方。')
+    h_cells = split_pipe_row(lines[hi])
+    for i in range(hi + 1, ri + 1):
+        r_cells = split_pipe_row(lines[i])
+        divider = all(re.fullmatch(r':?-{3,}:?', c) for c in r_cells)
+        if (len(h_cells) < 2 or len(h_cells) != len(r_cells) or divider != (i == hi + 1)
+                or '\\|' in lines[i] or '\\|' in header):
+            raise ValueError('table_header 与数据行须在同一连续表格，列数一致且只含一个分隔行。')
     metric_cols = [idx for idx, cell in enumerate(h_cells) if re.search(literal(metric), cell)]
     if len(metric_cols) != 1:
         raise ValueError(f'metric "{metric}" 须在 table_header 中唯一匹配一列。')
     col = metric_cols[0]
-    return h_cells[col], r_cells[col], r_cells
+    return h_cells, r_cells, col
 
 
 def match_source_span(source, q):
-    anchor = re.compile(r'(?<![A-Za-z0-9_.+−-])' + re.escape(q) + r'(?![A-Za-z0-9/·⁻¹²³^-]|[.,]\d)')
-    lines = source['content'].splitlines()
-    if any(anchor.search(' '.join(line.split())) for line in lines):
-        if ' layout chars ' in source['locator'] and not any(
-                anchor.search(' '.join(cell.split())) for line in lines for cell in re.split(r'\s{4,}', line)):
-            raise ValueError('版面提取中数据跨越较宽空白，可能跨栏；请分列留证并核对原页。')
+    ends_number = q[-1:].isdigit() or q.endswith((r'\)', '$', '}', '</sup>'))
+    tail = rf'(?!\s*(?:±|{UNIT_TOKENS}))' if ends_number else ''
+    leading = r'(?<![<>≤≥≈~∼])(?<![<>≤≥≈~∼] )' if re.match(r'[+−\d.$-]|\\\(', q) else ''
+    anchor = re.compile(r'(?<![A-Za-z0-9_.+−-])' + leading + re.escape(q) + TOKEN_END + tail)
+    if re.search(r'\.pdf p\.\d+ chars ', source['locator'], re.I):
+        # The plain extractor can insert a single space between distant columns.
+        # Only corroborate against a layout from the very same read, never a later file.
+        if not source.get('layout_text') or not _matches_lines(source['layout_text'], anchor, True):
+            raise ValueError('普通 PDF 引文无法在同页版面内核对，可能跨栏；请查看 layout 或填 unbound_reason。')
+    if _matches_lines(source['content'], anchor, ' layout ' in source['locator']):
         return
-    # Allow continuous 2–4 line prose wrap in non-layout plain PDF or Markdown text,
-    # never across blank lines, pipe tables, wide-gap columns, or short label lines.
-    if ' layout chars ' not in source['locator']:
-        for width in (2, 3, 4):
-            for idx in range(len(lines) - width + 1):
-                window = lines[idx:idx + width]
-                if any(not ln.strip() or '|' in ln or re.search(r'[ \t]{4,}', ln) for ln in window):
-                    continue
-                if any(len(re.sub(r'\s+', '', ln)) < 25 for ln in window[:-1]):
-                    continue
-                if anchor.search(' '.join(' '.join(window).split())):
-                    return
     raise ValueError('统计绑定要求原文单行、连续正文（最多4行）或带表头的表格行；跨栏或跨页请拆证据并保留人工核对项。')
+
+
+def _matches_lines(text, anchor, layout):
+    lines = text.splitlines()
+    for line in lines:
+        if '|' not in line and any(anchor.search(' '.join(cell.split())) for cell in re.split(r' {4,}|\t', line)):
+            return True
+    # Match contiguous rows only, tracking the same column by its left edge.
+    active = []
+    for line in lines:
+        following = []
+        if '|' not in line:
+            for match in re.finditer(r'\S(?:[^\t\n]*?\S)?(?= {4,}|\t| *$)', line):
+                cell = ' '.join(match[0].split())
+                if re.match(r'(?i)^(?:fig(?:ure)?\.?|table|note|footnote)(?:\s|[:：])|^[*†‡]|^[图表]\s*\d|^注[:：]', cell):
+                    continue
+                start = match.start()
+                windows = [(cell, 1)]
+                for x, prefix, size in active:
+                    if abs(x - start) <= (3 if layout else 0):
+                        joined = prefix + ' ' + cell
+                        if anchor.search(joined):
+                            return True
+                        windows.append((joined, size + 1))
+                if len(cell.replace(' ', '')) >= 25 and not re.search(r'[。；;.!?]$', cell):
+                    following.extend((start, window, n) for window, n in windows if n < 4)
+        active = following
+    return False
 
 
 def unit_pattern(unit):
@@ -159,6 +202,114 @@ def header_has_unit(header_cell, unit):
     if unit == 'dimensionless':
         return False
     return bool(re.search(r'(?:[\(\[/]\s*|,\s*)' + re.escape(unit) + r'(?:\s*[\)\]]|$)', header_cell))
+
+
+def inline_powers(text):
+    """Literal Markdown math tokens; no field or condition is inferred."""
+    marks = []
+    # Never swallow another expression while looking for a trailing unit.
+    # Only the explicit multiplication command is valid inside these numbers.
+    math = r'(?P<value>\\\((?:[^\\\r\n]|\\times){1,90}\\\)|\$[^$\r\n]{1,90}\$)'
+    for hit in re.finditer(r'(?<![\w.])' + math + r' {0,3}(?P<unit>[fpnuµμm]?M)(?![\w/·⁻⁺^-])', text):
+        raw = hit['value']
+        if '^' not in raw or len(raw) > 94 or '    ' in hit[0] or '\t' in raw:
+            continue
+        try:
+            number(raw)
+        except ValueError:
+            continue
+        marks.append(dict(offset=hit.start(), value=raw, unit=hit['unit']))
+        if len(marks) == 3:
+            break
+    return marks
+
+
+def _limit_phrases(source):
+    """Yield only text immediately tying a labelled limit to one explicit condition."""
+    text = source['content']
+    label = re.compile(r'\b(?P<metric>(?:limit of (?:detection|quantification)|(?:detection|quantification) limit)'
+                       r'(?: \(LO[DQ]\))?|LO[DQ])(?: of| was| is|:| =)?\s+$', re.I)
+    # Preserve the whole phrase, without guessing whether it describes a
+    # target, a specimen or a method. Reject lists and incomplete clauses.
+    condition = re.compile(r'\s+(?:for|in|of)\s+([a-zA-Z][\w@+‐‑-]*(?:\s+[a-zA-Z][\w@+‐‑-]*){0,5})'
+                           r'(?=[.;。；](?:\s|$))', re.I)
+    for mark in [*source.get('superscripts', []), *source.get('inline_powers', [])]:
+        start = mark['offset']
+        raw = mark.get('raw', mark['value'])
+        if not text.startswith(raw, start):
+            continue
+        prefix = label.search(text, 0, start)
+        unit = re.compile(r' {0,3}' + re.escape(mark['unit'])).match(text, start + len(raw))
+        suffix = condition.match(text, unit.end()) if unit else None
+        if not prefix or not suffix or len(suffix[1]) > 60:
+            continue
+        if re.search(r'\b(?:and|or|but|versus|vs|respectively|with|whereas|while|from|to|not|than)\b', suffix[1], re.I):
+            continue
+        quote = text[prefix.start():suffix.end()]
+        if len(quote) <= 240 and not re.search(r'\n\s*\n|\t| {4,}', quote):
+            yield quote, dict(condition=' '.join(suffix[1].split()), metric=prefix['metric'],
+                              value=mark['value'], unit=mark['unit'])
+
+
+def field_hints(source):
+    """Suggest literal fields for a few unambiguous formats. Never create evidence."""
+    lines = source['content'].splitlines()
+    hints = []
+
+    def offer(quote, **fields):
+        m = dict(origin='reported', **fields)
+        try:
+            validate(dict(kind='observed', quote=quote, measurement=m), source)
+        except ValueError:
+            return
+        if len(hints) < 3 and len(quote) <= 240 and len(str(m)) <= 400:
+            hints.append(dict(quote=quote, measurement=m))
+
+    for quote, fields in _limit_phrases(source):
+        offer(quote, **fields)
+        if len(hints) == 3:
+            break
+    header = None
+    for i, line in enumerate(lines):
+        if len(hints) == 3:
+            break
+        line = line.strip()
+        if not line or len(line) > 300:
+            header = None
+            continue
+        if '|' in line:
+            cells = split_pipe_row(line)
+            if i and all(re.fullmatch(':?-{3,}:?', c) for c in cells):
+                header = lines[i-1].strip()
+                continue
+            if not header or len(header) > 300:
+                continue
+            columns = split_pipe_row(header)
+            names = [h.casefold() for h in columns]
+            if len(columns) != len(cells) or names.count('analyte') != 1 or names.count('matrix') != 1:
+                continue
+            analyte = cells[names.index('analyte')]
+            for col, cell in zip(columns, cells):
+                label = re.fullmatch(r'(LOD|LOQ|RSD|Recovery)\s*\(([^()]+)\)', col)
+                if label and re.fullmatch(NUM, cell):
+                    offer(line, table_header=header, condition=analyte, analyte=analyte,
+                          matrix=cells[names.index('matrix')], metric=label[1], unit=label[2], value=cell)
+                    break
+            continue
+        header = None
+        # Only explicit group, statistic, error type and sample size; never infer SD from ±.
+        stats = re.fullmatch(rf'(Group [\w-]+) ([\w -]+?) (mean|median) ({NUM})\s*±\s*({NUM})\s*'
+                             rf'({UNIT_TOKENS})\s*\((SD|SE|SEM)\)\s*n\s*=\s*(\d+)\.?', line)
+        if stats:
+            offer(line, condition=stats[1], metric=stats[2], statistic=stats[3], value=stats[4],
+                  error=stats[5], unit=stats[6], error_type='SD' if stats[7] == 'SD' else 'SE', n=stats[8])
+            continue
+        ef = re.fullmatch(r'([\w@.+/-]+ substrate) (?:exhibited|showed|had) an EF of (.+?) for ([\w-]+) at '
+                          rf'({NUM}\s*[fpnuµμm]?M)\.?', line)
+        if ef:
+            offer(line, condition=ef[1], metric='EF', value=ef[2], unit='dimensionless',
+                  analyte=ef[3], concentration=ef[4])
+    return hints
 
 
 def validate(row, source):
@@ -181,13 +332,25 @@ def validate(row, source):
 
     table_mode = 'table_header' in m
     if table_mode:
-        header_cell, target_cell, row_cells = match_table_cell(source, row['quote'], m['table_header'], m['metric'])
+        headers, row_cells, col = match_table_cell(source, row['quote'], m['table_header'], m['metric'])
+        header_cell, target_cell = headers[col], row_cells[col]
+        if m['unit'] == 'dimensionless' and re.search(rf'(?:^|[\s(\[/,])(?:{UNIT_TOKENS})(?=$|[\s)\]])', header_cell):
+            raise ValueError('表头已有物理单位或百分号，不可填写 dimensionless。')
+        if re.search(rf'[\(\[]\s*(?:{UNIT_TOKENS})\s*[\)\]]', header_cell) and not header_has_unit(header_cell, m['unit']):
+            raise ValueError('measurement.unit 与表头单位不一致。')
         q = target_cell
         context_text = ' | '.join(row_cells)
-        full_text = header_cell + ' ' + context_text
+        full_text = header_cell + ' ' + target_cell
     else:
         q = ' '.join(row['quote'].split())
         match_source_span(source, q)
+        # The quote remains verbatim. Only use typography captured with this
+        # observation, after corroborating the entire quote against the layout.
+        for mark in source.get('superscripts', []):
+            raw, start = mark['raw'], mark['offset']
+            flat = ' '.join(raw.split())
+            if flat in q and source['content'].count(raw) == 1 and source['content'].startswith(raw, start):
+                q = q.replace(flat, mark['value'])
         header_cell = ''
         context_text = q
         full_text = q
@@ -199,9 +362,13 @@ def validate(row, source):
     q_for_comp = re.sub(r'</?(?:sup|sub)>', '', q.rstrip('。'), flags=re.I)
     if re.search(comp_chars, q_for_comp, re.I):
         raise ValueError('请仅引用一个实验条件的数据；不等号需显式填入 comparator 字段。')
+    if not inferred and m['unit'] == 'dimensionless':
+        endpoint = re.escape(m.get('range_high', m.get('error', m['value'])))
+        if re.search(rf'(?<![\d.]){endpoint}\s*\)?\s*(?:{UNIT_TOKENS})(?![a-zA-Z])', q):
+            raise ValueError('原文数值带单位，不可用其他字段遮盖后填 dimensionless。')
 
     for k in ('condition', 'metric'):
-        if re.search(r'±|\bn\s*=|\d\s*/\s*\d|[<>≤≥]', m[k], re.I):
+        if re.search(r'±|\bn\s*=|\d\s*/\s*\d|[<>≤≥≈~∼]', m[k], re.I):
             raise ValueError(f'{k} 不应包含误差、样本量、不等号或分数。')
 
     if 'replicate_type' in m and m['replicate_type'] != 'unspecified':
@@ -210,14 +377,19 @@ def validate(row, source):
 
     context_fields = ('condition', 'subject', 'context', 'setting', 'analyte', 'matrix', 'method', 'concentration', 'control')
     if table_mode:
-        # Verify condition and optional context fields appear in the same table row.
+        # A value in a different column cannot supply a named stratum or sample size.
+        aliases = {'analyte': ('analyte', '分析物'), 'matrix': ('matrix', '基质'),
+                   'condition': ('condition', '条件'), 'method': ('method', '方法'),
+                   'subject': ('subject', '对象'), 'context': ('context', '队列', 'dataset'),
+                   'setting': ('setting', '场景'), 'control': ('control', '对照'),
+                   'concentration': ('concentration', '浓度')}
         for k in context_fields:
-            if k in m and not re.search(literal(m[k]), context_text):
-                raise ValueError(f'{k} 必须在该表格行中出现。')
-        # Consume any context fields that happen to sit inside the target cell.
-        for k in context_fields:
-            if k in m:
-                q = re.sub(literal(m[k]), ' ', q, count=1)
+            if k not in m:
+                continue
+            named = [i for i, h in enumerate(headers) if h.casefold().split(' (')[0] in aliases[k]]
+            fields = named or [i for i in range(len(headers)) if i != col]
+            if len(named) > 1 or not any(i != col and re.search(literal(m[k]), row_cells[i]) for i in fields):
+                raise ValueError(f'{k} 必须在本行对应的条件列中出现。')
         explicit = labels(target_cell) | labels(header_cell)
     else:
         explicit = labels(q)
@@ -227,7 +399,7 @@ def validate(row, source):
                 raise ValueError(f'{k} 必须在该条原文中出现。')
         for k in context_fields[1:]:
             if k in m:
-                if re.search(r'±|\bn\s*=', m[k], re.I):
+                if re.search(r'±|\bn\s*=|[<>≤≥≈~∼]', m[k], re.I):
                     raise ValueError(f'{k} 不应包含误差或样本量。')
                 if re.search(literal(m[k]), context_text):
                     q = re.sub(literal(m[k]), ' ', q)
@@ -253,7 +425,8 @@ def validate(row, source):
             raise ValueError('样本量 n 须为正整数。')
         q, count = re.subn(r'(?i)\bn\s*=\s*' + m['n'] + r'(?!\d|[.,]\d)', '', q)
         if count != 1:
-            if not (table_mode and re.search(r'(?i)\bn\s*=\s*' + m['n'] + r'(?!\d|[.,]\d)', context_text)):
+            if not (table_mode and sum(h.casefold() in ('n', 'sample size', '样本量') and v == m['n']
+                                       for h, v in zip(headers, row_cells)) == 1):
                 raise ValueError('n 与原文不符。')
 
     if {'low', 'high', 'level'} & m.keys():
@@ -269,20 +442,22 @@ def validate(row, source):
 
     has_range = bool({'range_low', 'range_high'} & m.keys())
     if has_range:
-        if not {'range_low', 'range_high'} <= m.keys() or calc or 'error' in m or 'comparator' in m:
+        if not {'range_low', 'range_high'} <= m.keys() or calc or {'error', 'error_type', 'comparator', 'numerator', 'denominator'} & m.keys():
             raise ValueError('范围值须同时给出 range_low 与 range_high，且不能与计算比例、± 误差或不等号混用。')
         r_low, r_high = number(m['range_low']), number(m['range_high'])
         if r_low > r_high:
             raise ValueError('range_low 不能大于 range_high。')
         u_pat = unit_pattern(m['unit'])
         sep = r'\s*(?:-|–|—|~|to|至)\s*'
+        if not re.fullmatch(re.escape(m['range_low']) + sep + re.escape(m['range_high']), m['value']):
+            raise ValueError('范围的 value 须与 range_low、range_high 数值及精度一致。')
         if u_pat is None:
-            r_pat = r'(?<![\d.−+<-])' + re.escape(m['range_low']) + sep + re.escape(m['range_high']) + rf'(?!\s*(?:{UNIT_TOKENS}))'
+            r_pat = r'(?<![\d.−+<-])' + re.escape(m['range_low']) + sep + re.escape(m['range_high']) + TOKEN_END + rf'(?!\s*(?:{UNIT_TOKENS}))'
         else:
             opt_u = rf'(?:\s*{u_pat})?'
-            req_u = rf'\s*{u_pat}(?![a-zA-Z0-9/·⁻¹²³^-])'
+            req_u = rf'\s*{u_pat}' + TOKEN_END
             if table_mode and header_has_unit(header_cell, m['unit']):
-                r_pat = r'(?<![\d.−+<-])' + re.escape(m['range_low']) + opt_u + sep + re.escape(m['range_high']) + opt_u + r'(?![a-zA-Z0-9/·⁻¹²³^-])'
+                r_pat = r'(?<![\d.−+<-])' + re.escape(m['range_low']) + opt_u + sep + re.escape(m['range_high']) + opt_u + TOKEN_END
             else:
                 r_pat = r'(?<![\d.−+<-])' + re.escape(m['range_low']) + opt_u + sep + re.escape(m['range_high']) + req_u
         q, count = re.subn(r_pat, '', q)
@@ -304,7 +479,7 @@ def validate(row, source):
         if ('error' in m) != ('error_type' in m) or (calc and ('error' in m or 'statistic' in m)):
             raise ValueError('± 误差须给出 error 和 error_type，不得附在计算比例上。')
         if not calc:
-            term = re.escape(m['value'])
+            term = re.escape(' '.join(m['value'].split()))
             if 'comparator' in m:
                 term = COMPARATOR_PATTERNS[m['comparator']] + r'\s*' + term
             if 'error' in m:
@@ -315,11 +490,11 @@ def validate(row, source):
             u_pat = unit_pattern(m['unit'])
             left_b = r'(?<![\d.−+-])' if 'comparator' in m else r'(?<![\d.−+<-])'
             if u_pat is None:
-                pattern = left_b + term + rf'(?![a-zA-Z0-9/·⁻¹²³^-])(?!\s*(?:{UNIT_TOKENS}))'
+                pattern = left_b + term + TOKEN_END + rf'(?!\s*(?:{UNIT_TOKENS}))'
             elif table_mode and header_has_unit(header_cell, m['unit']):
-                pattern = left_b + term + rf'(?:\s*{u_pat})?(?![a-zA-Z0-9/·⁻¹²³^-])'
+                pattern = left_b + term + rf'(?:\s*{u_pat})?' + TOKEN_END
             else:
-                pattern = left_b + term + rf'\s*{u_pat}(?![a-zA-Z0-9/·⁻¹²³^-])'
+                pattern = left_b + term + rf'\s*{u_pat}' + TOKEN_END
             q, count = re.subn(pattern, '', q)
             if count != 1:
                 raise ValueError('原文数值、精度、不等号、± 误差或单位不一致。')
@@ -327,19 +502,61 @@ def validate(row, source):
     # Strip DOI strings and non-measurement citation markers (Fig. 2, Table 1, [12], (2025))
     # before checking for stray unbound digits.
     q_residual = CITATION_NUM.sub(' ', DOI.sub(' ', q))
-    if re.search(r'\d|±|[<>≤≥]|\b(?:group|control|treated)\b|对照组|实验组', q_residual, re.I):
+    if re.search(r'\\[()]|\$|[⁻⁺⁰¹²³⁴⁵⁶⁷⁸⁹]', q_residual):
+        raise ValueError('科学计数法须照录完整上标或行内公式，保留定界符并核对单位。')
+    if table_mode and re.search(rf'(?<![a-zA-Z])(?:{UNIT_TOKENS})(?![a-zA-Z])', q_residual):
+        raise ValueError('单元格中另有单位或百分号，请核对表头和数据行。')
+    if re.search(r'\d|±|[<>≤≥≈~∼]|\b(?:group|control|treated)\b|对照组|实验组', q_residual, re.I):
         raise ValueError('还有未绑定数字、范围、不等号或误差，请缩小到单个数据记录或转人工核对。')
+
+
+def legacy_anchor(locator):
+    return ' cite://' in locator and not re.search(r' para\.\d+ cite://\S+$', locator)
+
+
+def source_path(locator):
+    return PurePosixPath(re.sub(r'(?: p\.\d+(?: layout)?)? (?:chars \d+-\d+|(?:para\.\d+ )?cite://\S+)$', '', locator))
 
 
 def document(row, pdfs=None):
     if row['url']:
         return row['url']
-    path = PurePosixPath(re.sub(r'(?: p\.\d+(?: layout)?)? chars \d+-\d+$', '', row['locator']))
+    path = source_path(row['locator'])
     if path.suffix.lower() == '.md' and path.parent != PurePosixPath('.'):
         companion = str(path.parent) + '.pdf'
         if pdfs is None or companion in pdfs:
             return companion
     return str(path)
+
+
+def _measurement_signature(row):
+    # Comparison only. Keep signs and significant trailing zeros, never convert
+    # units, and never use a normalized number to validate or rewrite a quote.
+    fields = row['measurement'].copy()
+    fields.pop('table_header', None)
+    if 'range_low' not in fields:
+        try:
+            fields['value'] = number(fields['value']).as_tuple()
+        except ValueError:
+            pass  # Leave an unrecognized historical spelling distinct.
+    return tuple(sorted(fields.items()))
+
+
+def missing_comparison_fields(m):
+    """Fields missing from the saved record, not necessarily from the paper."""
+    missing = []
+    if not (m.get('analyte') or m.get('subject')):
+        missing.append('analyte_or_subject')
+    if not (m.get('matrix') or m.get('context')):
+        missing.append('matrix_or_context')
+    for key in ('method', 'setting', 'control', 'statistic', 'n', 'replicate_type'):
+        if not m.get(key) or m[key] == 'unspecified':
+            missing.append(key)
+    if (m.get('analyte') or m.get('matrix') or re.search(r'\bLO[DQ]\b|detection limit|limit of detection|检[测出]限', m['metric'], re.I)) and not m.get('concentration'):
+        missing.append('concentration')
+    if m.get('error_type') == 'unknown':
+        missing.append('error_type')
+    return missing
 
 
 def compare(state):
@@ -357,6 +574,7 @@ def compare(state):
     opposing = {eid for c in state.get('candidates', []) for eid in c.get('contradicts', [])}
     opposing.update(eid for r in state.get('requirements', []) if r.get('status') == 'contradicted' for eid in r.get('evidence', []))
     pdfs = {document(e, set()) for e in state['evidence'] if not e['url']}
+    multiple = len({document(e, pdfs) for e in state['evidence'] if not e['url']}) > 1
     for e in state['evidence']:
         doc = document(e, pdfs)
         groups[doc].append(e['id'])
@@ -373,10 +591,15 @@ def compare(state):
             origin = m.get('origin', 'reported')
             by_origin[origin] = by_origin.get(origin, 0) + 1
             row = dict(evidence_id=e['id'], document=doc, locator=e['locator'], origin=origin,
-                       condition=m['condition'], metric=m['metric'], value=m['value'], unit=m['unit'],
-                       opposing=e['id'] in opposing)
-            for opt in ('subject', 'context', 'setting', 'analyte', 'matrix', 'method', 'concentration',
-                        'comparator', 'range_low', 'range_high', 'statistic', 'error', 'error_type', 'n', 'replicate_type'):
+                        condition=m['condition'], metric=m['metric'], value=m['value'], unit=m['unit'],
+                        opposing=e['id'] in opposing)
+            if 'observation_id' in e:
+                row['observation_id'] = e['observation_id']
+            if multiple:
+                row['not_recorded'] = missing_comparison_fields(m)
+            for opt in ('subject', 'context', 'setting', 'analyte', 'matrix', 'method', 'concentration', 'control',
+                        'comparator', 'range_low', 'range_high', 'statistic', 'error', 'error_type', 'n', 'replicate_type',
+                        'numerator', 'denominator', 'level', 'low', 'high'):
                 if opt in m:
                     row[opt] = m[opt]
             if role:
@@ -395,32 +618,70 @@ def compare(state):
                     analyte_units[(m['metric'], target, stratum)][m['unit']].append(e['id'])
     conflicts = []
     companion_conflicts = []
+    notation = []
+    matching_reports = []
+    stratify = []
     for entries in measures.values():
-        if len({tuple(sorted(e['measurement'].items())) for e in entries}) > 1:
-            ids = [e['id'] for e in entries]
-            conflicts.append(ids)
-            docs = {document(e, pdfs) for e in entries}
-            exts = {PurePosixPath(re.sub(r'(?: p\.\d+(?: layout)?)? chars \d+-\d+$', '', e['locator'])).suffix.lower()
-                    for e in entries if not e['url']}
-            if len(docs) == 1 and {'.pdf', '.md'} <= exts:
-                companion_conflicts.append(ids)
+        if len(entries) < 2:
+            continue
+        # Group exact labels only. Missing definitions are not evidence of equivalence.
+        fields = ('unit', 'method', 'setting', 'concentration', 'control', 'statistic', 'replicate_type',
+                  'error_type', 'subject', 'context', 'comparator', 'origin')
+        differences = [k for k in fields if len({e['measurement'].get(k) for e in entries}) > 1]
+        if differences:
+            stratify.append(dict(evidence=[e['id'] for e in entries], fields=differences))
+        strata = defaultdict(list)
+        same_doc = defaultdict(list)
+        reports = defaultdict(list)
+        for e in entries:
+            strata[tuple(e['measurement'].get(k) for k in fields)].append(e)
+            if not e['url']:
+                same_doc[document(e, pdfs)].append(e)
+                if e['measurement']['origin'] == 'reported':
+                    reports[_measurement_signature(e)].append(e)
+        # A review and a primary report can quote the same result even in the
+        # absence of a DOI. Agreement alone never establishes shared provenance.
+        for group in reports.values():
+            if len({document(e, pdfs) for e in group}) > 1:
+                matching_reports.append([e['id'] for e in group])
+        def differs(rows):
+            return len({_measurement_signature(e) for e in rows}) > 1
+        conflicts.extend([e['id'] for e in group] for group in strata.values() if differs(group))
+        for group in same_doc.values():
+            exts = {source_path(e['locator']).suffix.lower() for e in group}
+            if {'.pdf', '.md'} <= exts:
+                if differs(group):
+                    companion_conflicts.append([e['id'] for e in group])
+                elif len({e['measurement']['value'] for e in group}) > 1:
+                    notation.append([e['id'] for e in group])
     non_comparable = [dict(metric=metric, analyte=analyte, by_matrix=dict(mats))
                       for (metric, analyte), mats in analyte_matrices.items() if len(mats) > 1]
     non_comparable_strata = [dict(metric=metric, target=target, by_context=dict(ctx))
                              for (metric, target), ctx in target_strata.items() if len(ctx) > 1]
     unit_mismatches = [dict(metric=metric, analyte=analyte, matrix=mat, by_unit=dict(units))
                        for (metric, analyte, mat), units in analyte_units.items() if len(units) > 1]
+    # Compute on every row, before display truncation. A path group is not an
+    # independent study and a paired Markdown copy adds no new document here.
+    opposed = [group for group in groups.values() if opposing.intersection(group)]
+    reported = [row for row in matrix_rows if row['origin'] == 'reported']
+    recorded = {field: sum(bool(row.get(field) and row[field] != 'unspecified') for row in reported)
+                for field in ('analyte', 'subject', 'matrix', 'context', 'method', 'concentration', 'statistic', 'n')}
     return dict(shared_source_groups=[g for g in groups.values() if len(g) > 1],
+                opposing_records=sum(len(opposing.intersection(g)) for g in opposed), opposing_documents=len(opposed),
+                reported_field_counts=recorded,
                 shared_doi_groups=[g for g in references.values() if len(g) > 1],
+                matching_reports=matching_reports,
                 possible_disagreements=conflicts,
+                comparison_gaps=stratify,
                 companion_disagreements=companion_conflicts,
+                companion_notation_differences=notation,
                 non_comparable_matrices=non_comparable,
                 non_comparable_strata=non_comparable_strata,
                 unit_mismatches=unit_mismatches,
                 review_citations=review_citations,
                 duplicate_reports=duplicate_reports,
                 primary_study_documents=len(primary_docs),
-                matrix=matrix_rows[:40],
+                matrix=matrix_rows[:40], matrix_total=len(matrix_rows), matrix_truncated=len(matrix_rows) > 40,
                 bound=by_origin['reported'] + by_origin['calculated_percent'],
                 bound_by_origin=by_origin,
-                scope='同路径、配套目录或相同 DOI 仅提示可能同源；同名指标和条件的字段差异需回查，不同基质/数据集/实验条件或不同量纲单位不可直接比较，综述转引不计入独立原始研究。')
+                scope='not_recorded 仅指本条未记录或未定义，须确认是否适用，不能推断论文未报告。同路径、配套目录或相同 DOI 仅提示可能同源；不同基质、实验条件或量纲不可直接排名，综述转引不计入独立原始研究。')
