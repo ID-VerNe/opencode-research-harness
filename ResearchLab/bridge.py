@@ -14,6 +14,7 @@ if __name__ == '__main__':
     sys.path.insert(0, str(ROOT))  # uv launches the bridge with -I.
 import measurements
 import know_layer
+import prep_papers
 
 PAPERS = ROOT / 'papers'
 HARNESS = ROOT.parent / 'Ichnia' / 'harness'
@@ -561,6 +562,29 @@ def know_op(db, args):
     raise ValueError('know.action 须为 validate、sync、search、read_anchor、paper、flag 或 verify_quote。')
 
 
+def prep_op(args):
+    action = args.get('action')
+    folder = paper_path(args.get('folder', ''))
+    if not folder.is_dir():
+        raise ValueError('folder 须为 papers/ 内的有效目录。')
+    db_path = know_layer.default_db_path()
+    if action == 'status':
+        return prep_papers.prep_status(folder, db_path=db_path)
+    if action == 'sync':
+        return know_layer.sync_papers(papers_dir=PAPERS, db_path=db_path)
+    if action == 'prep':
+        step = args.get('step', 'all')
+        llm_verify = bool(args.get('llm_verify', False))
+        dry_run = bool(args.get('dry_run', False))
+        try:
+            res = prep_papers.run_paper_prep(folder, step=step, llm_verify=llm_verify, dry_run=dry_run)
+        except (FileNotFoundError, RuntimeError) as exc:
+            raise ValueError(str(exc)) from exc
+        synced = know_layer.sync_papers(papers_dir=PAPERS, db_path=db_path)
+        return res | dict(sync=synced)
+    raise ValueError('prep.action 须为 status、sync 或 prep。')
+
+
 def process(db, op, args, question=None):
     db.executescript('''
         CREATE TABLE IF NOT EXISTS sources(id INTEGER PRIMARY KEY, kind TEXT, locator TEXT,
@@ -580,6 +604,8 @@ def process(db, op, args, question=None):
     db.execute('BEGIN' if op in ('recall', 'audit', 'resume') else 'BEGIN IMMEDIATE')
     if op == 'know':
         return know_op(db, args)
+    if op == 'prep':
+        return prep_op(args)
     if op == 'paper':
         from pypdf.errors import PyPdfError
         try:

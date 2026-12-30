@@ -902,6 +902,14 @@ class ResearchTests(unittest.TestCase):
         info = self.call('know', dict(action='paper', paper_id='study_a'))
         self.assertEqual(info['claims'][0]['conflicting'], '需核对独立重复次数')
 
+        # 7. research_prep status, sync, and path traversal rejection
+        st = self.call('prep', dict(action='status'))
+        self.assertEqual(st['folder_stats']['pdfs'], 1)
+        self.assertEqual(st['folder_stats']['markdowns'], 1)
+        self.assertTrue(st['kb']['ready'])
+        with self.assertRaises(ValueError):
+            self.call('prep', dict(action='status', folder='../'))
+
 
 if __name__ == '__main__':
     unittest.main()

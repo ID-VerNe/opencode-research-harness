@@ -25,7 +25,7 @@ before(async () => {
   await mkdir(join(root, 'papers'))
   await writeFile(join(root, 'papers', 'test.md'), '样本 30 人。')
   await symlink(fileURLToPath(new URL('../Ichnia/', import.meta.url)), join(fixture, 'Ichnia'), 'junction')
-  for (const file of ['bridge.py', 'measurements.py', 'know_layer.py', 'requirements.txt']) {
+  for (const file of ['bridge.py', 'measurements.py', 'know_layer.py', 'prep_papers.py', 'requirements.txt']) {
     await copyFile(new URL(file, import.meta.url), join(root, file))
   }
   const path = join(dir, 'ichnia.mjs')
@@ -71,7 +71,7 @@ const result = (name, value) => ({ role: 'tool', content: [
 ] })
 
 test('research tools and system prompt stay static across steps and isolate coding/MCP/global instructions', () => {
-  const regular = ['commit_research_state', 'question', 'research_know', 'research_paper', 'research_recall', 'skill', 'websearch']
+  const regular = ['commit_research_state', 'question', 'research_know', 'research_paper', 'research_prep', 'research_recall', 'skill', 'websearch']
   const recalled = result('research_recall', { base_version: 0, state: null, latest_sources: [] })
   const turn = [user('查公开论文'), recalled]
   const rawSystem = [
@@ -184,6 +184,13 @@ test('checkpoint gates at execution time without mutating outgoing tools, system
   const anchored = await run('research_know', { action: 'read_anchor', cite: found.hits[0].cite }, id)
   assert.match(anchored.observation_id, /^O\d+$/)
   assert.match(anchored.content, /样本 30 人/)
+
+  // research_prep: status & sync work offline, while online paper-prep is blocked when prompt says 离线/不联网
+  const st = await run('research_prep', { action: 'status' }, id)
+  assert.equal(st.folder_stats.markdowns, 1)
+  const blockedPrep = await run('research_prep', { action: 'prep' }, id)
+  assert.equal(blockedPrep.blocked, true)
+  assert.match(blockedPrep.error, /不联网|离线/)
 })
 
 test('only a completed compaction restores the same research session, without authorizing commits', async () => {
