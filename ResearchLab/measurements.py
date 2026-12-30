@@ -522,6 +522,8 @@ def document(row, pdfs=None):
     if row['url']:
         return row['url']
     path = source_path(row['locator'])
+    if path.suffix.lower() == '.pdf':
+        return str(path.with_suffix('.pdf'))
     if path.suffix.lower() == '.md' and path.parent != PurePosixPath('.'):
         companion = str(path.parent) + '.pdf'
         if pdfs is None or companion in pdfs:
@@ -542,21 +544,46 @@ def _measurement_signature(row):
     return tuple(sorted(fields.items()))
 
 
+COMPARISON_AXES = {'analyte_or_subject': ('analyte', 'subject'), 'matrix_or_context': ('matrix', 'context'),
+                   'method': ('method',)}
+
+
+def recorded_value(m, key):
+    value = m.get(key)
+    return value if value and value.casefold() not in ('unspecified', 'unknown', 'n/a', '未说明', '未知') else None
+
+
 def missing_comparison_fields(m):
     """Fields missing from the saved record, not necessarily from the paper."""
-    missing = []
-    if not (m.get('analyte') or m.get('subject')):
-        missing.append('analyte_or_subject')
-    if not (m.get('matrix') or m.get('context')):
-        missing.append('matrix_or_context')
-    for key in ('method', 'setting', 'control', 'statistic', 'n', 'replicate_type'):
-        if not m.get(key) or m[key] == 'unspecified':
+    missing = [axis for axis, keys in COMPARISON_AXES.items() if not any(recorded_value(m, k) for k in keys)]
+    for key in ('setting', 'control', 'statistic', 'n', 'replicate_type'):
+        if not recorded_value(m, key):
             missing.append(key)
-    if (m.get('analyte') or m.get('matrix') or re.search(r'\bLO[DQ]\b|detection limit|limit of detection|检[测出]限', m['metric'], re.I)) and not m.get('concentration'):
+    if (m.get('analyte') or m.get('matrix') or re.search(r'\bLO[DQ]\b|detection limit|limit of detection|检[测出]限', m['metric'], re.I)) and not recorded_value(m, 'concentration'):
         missing.append('concentration')
     if m.get('error_type') == 'unknown':
         missing.append('error_type')
     return missing
+
+
+def opposing_ids(state):
+    ids = {eid for c in state.get('candidates', []) for eid in c.get('contradicts', [])}
+    ids.update(eid for r in state.get('requirements', []) if r.get('status') == 'contradicted' for eid in r.get('evidence', []))
+    return ids
+
+
+def condition_differences(rows):
+    """Literal contrasts across document groups. Include the linked IDs, never impute missing values."""
+    result = {}
+    for field in ('analyte', 'subject', 'matrix', 'context', 'method', 'setting', 'concentration', 'control',
+                  'statistic', 'replicate_type', 'unit'):
+        recorded = [(row, value) for row in rows if (value := recorded_value(row, field))]
+        if len({row['document'] for row, _ in recorded}) < 2:
+            continue
+        values = {v if field in ('unit', 'concentration') else v.casefold() for _, v in recorded}
+        if len(values) > 1:
+            result[field] = [row['evidence_id'] for row, _ in recorded]
+    return result
 
 
 def compare(state):
@@ -571,8 +598,8 @@ def compare(state):
     duplicate_reports = []
     primary_docs = set()
     matrix_rows = []
-    opposing = {eid for c in state.get('candidates', []) for eid in c.get('contradicts', [])}
-    opposing.update(eid for r in state.get('requirements', []) if r.get('status') == 'contradicted' for eid in r.get('evidence', []))
+    opposing = opposing_ids(state)
+    primary_opposing = set()
     pdfs = {document(e, set()) for e in state['evidence'] if not e['url']}
     multiple = len({document(e, pdfs) for e in state['evidence'] if not e['url']}) > 1
     for e in state['evidence']:
@@ -585,6 +612,8 @@ def compare(state):
             duplicate_reports.append(e['id'])
         elif role == 'primary_study':
             primary_docs.add(doc)
+            if not e['url'] and e['id'] in opposing:
+                primary_opposing.add(doc)
         for doi in sorted({s.rstrip('.,;:)').lower() for s in DOI.findall(e['quote'] + ' ' + e['url'])}):
             references[doi].append(e['id'])
         if m := e.get('measurement'):
@@ -662,13 +691,27 @@ def compare(state):
                        for (metric, analyte, mat), units in analyte_units.items() if len(units) > 1]
     # Compute on every row, before display truncation. A path group is not an
     # independent study and a paired Markdown copy adds no new document here.
-    opposed = [group for group in groups.values() if opposing.intersection(group)]
+    opposed = [[eid for eid in group if eid in opposing] for group in groups.values() if opposing.intersection(group)]
     reported = [row for row in matrix_rows if row['origin'] == 'reported']
-    recorded = {field: sum(bool(row.get(field) and row[field] != 'unspecified') for row in reported)
-                for field in ('analyte', 'subject', 'matrix', 'context', 'method', 'concentration', 'statistic', 'n')}
+    local_ids = {e['id'] for e in state['evidence'] if not e['url'] and
+                 e.get('study_role') not in ('review_citation', 'duplicate_report')}
+    eligible = {row['evidence_id']: row for row in reported if row['evidence_id'] in local_ids}
+    differences = {}
+    for req in state.get('requirements', []):
+        if req.get('id') and len(eligible) > 1:
+            linked = [eligible[eid] for eid in dict.fromkeys(req['evidence']) if eid in eligible]
+            if contrast := condition_differences(linked):
+                differences[req['id']] = contrast
+    recorded = {field: sum(bool(recorded_value(row, field)) for row in reported)
+                for field in ('analyte', 'subject', 'matrix', 'context', 'method', 'concentration', 'statistic', 'n',
+                              'setting', 'control', 'replicate_type', 'error_type')}
+    gaps = {axis: [row['evidence_id'] for row in reported if axis in row.get('not_recorded', [])]
+            for axis in COMPARISON_AXES}
     return dict(shared_source_groups=[g for g in groups.values() if len(g) > 1],
-                opposing_records=sum(len(opposing.intersection(g)) for g in opposed), opposing_documents=len(opposed),
-                reported_field_counts=recorded,
+                opposing_records=sum(map(len, opposed)), opposing_documents=len(opposed), opposing_groups=opposed,
+                opposing_primary_documents=len(primary_opposing), reported_field_counts=recorded,
+                condition_differences=differences,
+                reported_gaps={k: v for k, v in gaps.items() if v},
                 shared_doi_groups=[g for g in references.values() if len(g) > 1],
                 matching_reports=matching_reports,
                 possible_disagreements=conflicts,
@@ -684,4 +727,4 @@ def compare(state):
                 matrix=matrix_rows[:40], matrix_total=len(matrix_rows), matrix_truncated=len(matrix_rows) > 40,
                 bound=by_origin['reported'] + by_origin['calculated_percent'],
                 bound_by_origin=by_origin,
-                scope='not_recorded 仅指本条未记录或未定义，须确认是否适用，不能推断论文未报告。同路径、配套目录或相同 DOI 仅提示可能同源；不同基质、实验条件或量纲不可直接排名，综述转引不计入独立原始研究。')
+                scope='not_recorded 和 reported_gaps 仅指本条未记录或未定义，须确认适用性，不能推断论文未报告。缺项本身不构成反例。condition_differences 只列条件关联文档的字段文字差异，单位须核对换算。opposing_groups 按路径、配套目录或 URL 归组，原研究角色未经核实，文档数不代表独立实验数。')

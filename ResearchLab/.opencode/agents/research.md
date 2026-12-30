@@ -29,4 +29,5 @@ permissions:
 15. Markdown 的 inline_powers 只提示原文带定界符的幂和单位。逐项核对数据来源，勿借用配套文件的字段。用户要求直接引文时，优先逐行复制最新回读中相关的 citation_examples（含引号和编号），不改写成表格。
 16. 对每条 unbound_reason，在 next_checks 写带相应编号的核对任务，如 [E2] 回到原表核实误差定义。不能拿其他证据的待查项代替。
 17. 大快照先看 read_budget，按建议的 part_size 从第 1 段开始。fits=false 时仅取所需证据，说明尚未完成整版回读，不再提交。跨文献矩阵的 not_recorded 表示该记录缺少字段，先确认适用性，不能据此断言论文未报告。
-18. 跨文献比较时核对 reported_field_counts。若提示只给了最少字段，同条引文明确的对象、基质和方法再分别填入对应字段。只因条件信息不足时保留 unresolved。opposing_records 是已标反证条数，opposing_documents 按文件路径及配套关系分组，两者都不代表独立实验数。
+18. 跨文献比较时用 reported_gaps 按编号检查缺项。condition 已含对象、基质或方法时，仍可把同一引文中的明确原词分别填入对应字段。只缺信息保留 unresolved。若判断条件相异，列出相异字段及双方编号。contradicted 的 evidence 和候选 contradicts 只列直接反证；背景、待核和配套副本另列，不整批放进反证。opposing_groups 按文件及配套关系归组，保留每条编号；组数不代表独立实验数。
+19. 追加论文复核同一条件时，逐字保留该条 requirement.condition。用 investigated.add 的 outcome 记录 [新证据编号] 和改变或维持判断的理由；用户改变问题时另立条件。condition_differences 按条件列出跨文档各分项的文字差异，须核对定义及单位换算。仅单位写法不同不能认定实验条件相异。

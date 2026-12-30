@@ -1,5 +1,6 @@
 """One local request per process. Only the reader and search hook create observations."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -225,10 +226,7 @@ def review_lines(text, evidence, issues):
     return flags
 
 
-def opposing_ids(state):
-    ids = {eid for c in state['candidates'] for eid in c['contradicts']}
-    ids.update(eid for r in state['requirements'] if r['status'] == 'contradicted' for eid in r['evidence'])
-    return ids
+opposing_ids = measurements.opposing_ids
 
 
 def quote_position(source, item):
@@ -374,11 +372,13 @@ def citation_check(db, state, text):
     if comparison['needs_recheck']:
         review.insert(0, '历史绑定未通过当前规则，已排除出比较矩阵，须回读后核对：' + ','.join(comparison['needs_recheck'][:8]))
     if comparison['opposing_records'] > comparison['opposing_documents']:
-        review.append('多条反证来自同一文档或配套文件。保留每条编号，不能按条数推断独立反例数。')
-    counts = comparison['reported_field_counts']
-    if (any('not_recorded' in row for row in comparison['matrix']) and comparison['bound_by_origin']['reported']
-            and not any(counts[k] for k in ('analyte', 'subject', 'matrix', 'context', 'method'))):
-        review.append('已绑定报告值均未分项记录对象、基质或实验方法。回查原文，区分条件缺失与实际反例。')
+        review.insert(0, f"已标反证 {comparison['opposing_records']} 条，按文档及配套文件归为 {comparison['opposing_documents']} 组。保留每条编号，不能推断独立反例数。")
+    if gaps := comparison['reported_gaps']:
+        details = '；'.join(f'{key}: {",".join(rows[:5])}' for key, rows in gaps.items())
+        review.insert(0, '以下报告值未分项记录可比条件，按各自引文核对。缺项本身不构成反例：' + details)
+    units_only = [rid for rid, contrast in comparison['condition_differences'].items() if set(contrast) == {'unit'}]
+    if units_only:
+        review.insert(0, '已记录的分项仅发现单位写法不同，须核对量纲与换算，不能仅据此判定实验条件相异：' + ','.join(units_only[:8]))
     if comparison['companion_disagreements']:
         review.insert(0, 'PDF 与配套 Markdown 的测量字段不一致，请回查原 PDF 并保留差异。')
     elif comparison['possible_disagreements']:
@@ -509,6 +509,7 @@ def state_view(state, args):
     count = (len(raw) + width - 1) // width
     if 'part' not in args:
         return dict(state=progress(state), partial=True, parts=count, state_chars=len(raw),
+                    state_sha256=hashlib.sha256(raw.encode('utf8')).hexdigest(),
                     next='这里只是索引，不能提交。逐次单独用相同 version 和 part=1 至 parts 读完整快照；改变 part_size 时从 1 重新读。')
     part = args['part']
     if type(part) is not int or not 1 <= part <= count:
@@ -644,6 +645,34 @@ def select_review(raw, candidates, selection_only=False):
 def follow_up_ids(state):
     return {eid for check in state['next_checks'] if re.search(r'\w', REFERENCE.sub('', check))
             for eid in REFERENCE.findall(check)}
+
+
+def check_comparison_updates(state, merged, explained):
+    """Require a new outcome per added document when revisiting a multi-document question."""
+    previous = {r['id']: r for r in state['requirements']}
+    updates = [r for r in merged['requirements'] if r['id'] in previous and
+               len(previous[r['id']]['evidence']) >= 2 and r['evidence'] != previous[r['id']]['evidence']]
+    if not updates:
+        return
+    # Use the same PDF set on both sides so a newly imported companion cannot
+    # turn a spelling change in the document key into a new study.
+    pdfs = {measurements.document(e, set()) for s in (state, merged) for e in s['evidence'] if not e['url']}
+    def documents(snapshot):
+        return {e['id']: measurements.document(e, pdfs) for e in snapshot['evidence'] if not e['url']
+                and e.get('study_role') not in ('review_citation', 'duplicate_report')}
+    old, new = documents(state), documents(merged)
+    for req in updates:
+        prior = {old[eid] for eid in previous[req['id']]['evidence'] if eid in old}
+        if len(prior) < 2:
+            continue
+        added = {}
+        for eid in req['evidence']:
+            if eid in new and new[eid] not in prior:
+                added.setdefault(new[eid], set()).add(eid)
+        for ids in added.values():
+            if not ids.intersection(explained):
+                choices = ' 或 '.join(f'[{eid}]' for eid in sorted(ids))
+                raise ValueError(f"{req['id']} 新增比较文档，须在 investigated.add 的 outcome 中写明 {choices} 和维持或修改判断的理由。")
 
 
 def validate_delta(research, runtime, args):
@@ -916,11 +945,12 @@ def process(db, op, args, question=None, prompt=None):
         new = {e['id']: e for e in merged['evidence'] if e['id'] in remaining}
         changed = {eid for eid, row in old.items() if eid not in new or any(
             row[k] != new[eid][k] for k in ('observation_id', 'quote'))}
-        explained = {eid for r in merged['investigated'] if r not in state['investigated'] and REFERENCE.sub('', r['outcome']).strip()
+        explained = {eid for r in merged['investigated'] if r not in state['investigated'] and re.search(r'\w', REFERENCE.sub('', r['outcome']))
                      for eid in REFERENCE.findall(r['outcome'])}
         if changed - explained:
             raise ValueError('撤回或更换反证须在 investigated.add 的 outcome 中写明 [E编号] 和原因：'
                              + ','.join(sorted(changed - explained)))
+        check_comparison_updates(state, merged, explained)
     if (merged['answer_status'] == 'ready' and not REFERENCE.search(merged['draft_answer'])
             and (not state or state['answer_status'] != 'ready' or state['draft_answer'] != merged['draft_answer'])):
         raise ValueError('标为 ready 前须在 draft_answer 中引用已提交的 [E编号]；证据不足请保持 not_ready。')

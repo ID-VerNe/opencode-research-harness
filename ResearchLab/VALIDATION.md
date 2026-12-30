@@ -2,7 +2,58 @@
 
 环境：Windows、OpenCode 2.7.0、Node.js 22、uv 离线缓存、Python 3.12。科研模型测试均在专用会话运行，核对 OpenCode 的 `providerID=magpie`、`id=group/local-origin-qwen4-35b-a3b`、`variant=xhigh`。这是 OpenCode 记录的路由与档位；没有检查服务端的权重文件。模型与全局配置保持原样。
 
-## 最新验收 · 双论文、三论文与重启恢复（2026-12-30）
+## 最新验收 · 三论文修订失败定位与提交校验（2026-12-30）
+
+### 真实本地 · `validate_local.py --three-papers` 未通过 `outcome_linked`
+
+沿用既有小样本，先读两篇 PDF，再追加第三篇和配套 Markdown。只向指定本地 `research` 智能体开放，开发会话仅看脱敏统计。两个独立进程用时 281.8 / 222.7 秒，均退出 0；主请求 6 + 5，累计主请求与实际助手各 11/11 符合指定路由和档位。无辅助生成、压缩请求或已完成压缩。验收脚本退出 1。本轮未重跑双论文、未联网检索文献。
+
+- 两轮终答均为 `matched`，各有 2 条直接引文核到当轮两个新文件，问题和未关联引号均为 0，人工提示 5 / 8 条，自动纠正 0 / 0。各 2 次有效阅读，0 重复落库，0 工具错误。首轮 1 次提交被拒后成功，次轮首次提交成功。
+- v1 原文及报告值均 2/2；v2 原文 4/4、数字绑定作者报告值 3/3、旧证据保留 2/2，`needs_recheck=0`。角色 3 条原研究、1 条重复报告；同源组 1、配套写法差异 1、配套冲突 0，待查 6。分析物 2/3、方法 1/3、基质或场景、统计量、样本量均 0/3。这些比例只描述已保存的记录。
+- 两版 R1 均 `unresolved`，反证及反证组均为 0。v2 R1 关联 3 个编号，纳入排名检查的 PDF 报告值 2 条，差异只有单位。`condition_preserved=True`、`new_study_linked=True`、`companion_paired=True`、`outcome_linked=False`。虽有 1 条调查记录，新增 `outcome` 未同时满足第三篇编号与说明要求。脱敏结果不能进一步区分编号缺失、写到别处或缺少解释。**原报错**：`Local validation stopped: failed revision checks: outcome_linked`。本次没有验证非空反证组或科学结论。
+- 插件上下文读取 12 / 10 次，中位 3.50 / 4.70 ms，最大 11.78 / 11.67 ms；在这些读取中观测到的峰值为 6 / 13 条消息、15,916 / 44,054 个 JS 字符单位、36,644 / 66,772 个输入 token。非整轮累计或默认窗口压缩实测。`turn_prompt_tokens` 和总耗时采集为启动后加入。
+
+### 修复后 · 离线与模拟
+
+- [#16](https://github.com/ID-VerNe/opencode-research-harness/issues/16)、[#19](https://github.com/ID-VerNe/opencode-research-harness/issues/19)：构造第三篇追加到已有两组本地文档的同一条件，修复前缺少调查记录仍提交成功，回归报 `AssertionError: ValueError not raised`。`check_comparison_updates` 现按新增文档组核对新 `outcome`，拒绝后旧快照不变。旧编号、配套编号、仅标点、仅在路径写编号均拒绝，带新编号和理由的未决状态可提交。原有四项独立检查保留，另验配套角色、反证分组与原研究组数。未增加纠正次数，尚未以模型验证修复。
+- [#20](https://github.com/ID-VerNe/opencode-research-harness/issues/20)：按关联条件输出跨文档字段差异，排除转引、重复报告和非作者报告值。直接排名验收不接受仅凭单位差异判 `contradicted`，也不接受未换算的不同单位判 `supported`。仍需人工检查定义和适用范围。
+- [#21](https://github.com/ID-VerNe/opencode-research-harness/issues/21)：模拟回执含 `state.metadata.truncated=true` 时，即使正文仍能解析也不能授权提交。新 `--platform-clip` 的虚构临时库首段在 16,000 / 6,000 字符宽度下序列化为 52,259 / 23,226 字节。仅为本地构造，未观察到真实平台裁剪。`--large-recovery` 为注入模式。两者均检查裁剪类别、重取索引、分段预算与前后版本摘要。`--resume` 增查约束偏移、最后回答、只读前后版本和来源数。`--deep` 新增脱敏候选缺引与统计冲突计数。本轮未实跑这些模型场景。
+- `node --check .opencode/plugins/ichnia.js` 和临时注入插件语法通过；按 [本机验证](README.md#本机验证) 执行 `test_bridge.py -v` 74/74（7.004 秒），`node --test test_plugin.mjs` 9/9（89.917 秒）。Node 用模拟平台与模型、实际桥接和临时数据库。目录隔离现场检查及性能基准沿用下方旧记录。
+- 上游源码核对：`core/src/session/compaction.ts` 默认预留输入窗口的 15%（大窗口至少 16,000），触发取决于平台输入估算。`server/src/process.ts` 仅在有 `lifecycle` 时安装重启恢复；`cli/src/run/noninteractive.ts` 的继续运行会发送用户提示，不能据此认定原复查命令 ID 已重放。未中断用户进程，未实测默认 256k 窗口自然压缩、隔日续研或完整 OpenCode 服务中断恢复。
+
+SHA-256 前 12 位（真实场景按启动时源文件记录，临时验收插桩另计）：
+
+| 版本 | 插件 | 桥接 | 测量 | 验收 | 智能体 |
+| --- | --- | --- | --- | --- | --- |
+| 本次三论文启动 | `6d50fec6382e` | `e396b4f21c21` | `9623d2744e48` | `75a58d987d3f` | `443623bc1dac` |
+| 修复后离线回归 | `ff7249ee4726` | `c091fd390d21` | `96079202f4cc` | `12ebf4262779` | `68a5f838f994` |
+
+## 历史验收 · 跨文献比较和大快照（2026-12-30）
+
+### 真实本地 · `validate_local.py --three-papers` 未通过最后的修订检查
+
+仅用既有三个小样本和一份配套文本。分两批离线开放给指定 `research` 智能体，开发会话仅看脱敏统计。用时 158.9 + 225.0 秒；新增主请求 5 + 7，累计主请求及实际助手各 12/12 符合指定路由，无额外生成、压缩请求或完成的压缩。两个 OpenCode 进程均返回 0，验收脚本返回 1。未再运行双论文或联网检索。
+
+- 两轮终答均 `matched`，各 2 处直接引文通过对应的两个新文件检查，各 0 问题、0 未关联引号、5 项人工提示。首轮无纠正，次轮 1 次。各有两次有效文件读取、一次成功提交，0 拒绝、0 工具错误、0 重复落库。插件上下文读取 10 / 14 次，中位 4.46 / 4.60 ms，最大 11.25 / 14.21 ms。
+- v1 原文 2/2、作者报告值 2/2；v2 原文 4/4、数字 3/3 绑定作者报告值、旧证据保留 2/2，`needs_recheck=0`。v2 角色为 3 条原研究、1 条重复报告，同源组 1、配套写法差异 1、配套冲突 0，待查 5。与上轮三篇的字段均未填相比，此次 3 条测量中有 2 条填分析物、1 条填方法，基质或场景、统计量、样本量仍均为 0。不能据此推断全文缺项。
+- 两版 R1 均 `unresolved`，反证编号、反证文档组、标为原研究的本地反证组均为 0。v2 R1 关联 4 条，含新增 PDF 的编号。可用于 `ranking_basis` 的 PDF 报告值只有 2 条，唯一检测到的分项差异为单位写法，仍需核实可换算性。本次无法验证非空反证分组，相关分支仅由虚构用例覆盖。
+- **失败原文**：`Local validation stopped: missing linked revision, changed question or incorrect companion grouping`。旧日志只明确 `new_study_linked=True`，没有分别记录 R1 条件逐字保留、含新编号与理由的新增 `investigated.outcome` 和准确配套分组；无法确定具体失败项。见 [#16](https://github.com/ID-VerNe/opencode-research-harness/issues/16) 和 [#19](https://github.com/ID-VerNe/opencode-research-harness/issues/19)。之后保留全部四项断言，独立输出布尔值和失败项名，细化次轮提示，已用虚构样例逐项验证，尚未用本地模型复测。
+
+### 离线、模拟和目录隔离
+
+- `node --check .opencode/plugins/ichnia.js` 通过；按 [本机验证](README.md#本机验证) 的 uv 命令执行 `test_bridge.py -v`，71/71（9.356 秒）。同条原文补录成功、跨来源补录拒绝且原版不变。验证部分缺项、未知值、综述和配套副本、同编号多次关联、超过矩阵 40 行的统计及修改依据检查。`ranking_basis` 仅对该题检查已记录字段，不判断科学等价性。
+- `node --test test_plugin.mjs` 9/9（124.544 秒）。模拟 OpenCode 与模型、实际 Python 桥接。大快照遇到显式裁剪、无效 JSON、等长内容替换或局部查询时不能据此提交。重取索引提示 6,000 字符分段，完整读完后核对 SHA-256。新增 `--large-recovery` 的验收器已在临时库用构造回执检查正反例。`--resume` 新增四次单独回读的顺序检查；新场景和增强后的顺序断言均未跑真实模型。
+- 真实 OpenCode API 按 `location[directory]` 查看注册列表：父目录 7 个智能体、5 个命令，无科研项；`ResearchLab` 首次为 0/0，加载后 8/9，含 `research` 和四条科研命令。工具与提示隔离另由模拟测试覆盖。峰值消息数、可见字符数与输入 token 仅在此轮三论文启动后加入验收脚本，未取得新模型数据。
+- 本轮未跑 `--deep`。插件子进程重启测试沿用模拟平台；上游 `execution/restart.ts` 与 `runner/llm.ts` 的恢复及中断工具处置不能证明重启后会复用原命令 ID。未终止用户进程，未验证完整 OpenCode 中断恢复、默认 256k 自然压缩或隔日续研。
+
+SHA-256 前 12 位，按启动时隔离副本与交接时文件区分：
+
+| 版本 | 插件 | 桥接 | 测量 | 验收 | 智能体 |
+| --- | --- | --- | --- | --- | --- |
+| 三论文复测 | `1b1e132e5647` | `099d27219e62` | `9623d2744e48` | `ffded47e3696` | `443623bc1dac` |
+| 交接时 | `6d50fec6382e` | `e396b4f21c21` | `9623d2744e48` | `75a58d987d3f` | `443623bc1dac` |
+
+## 上轮验收 · 双论文、三论文与重启恢复（2026-12-30）
 
 以下场景串行使用指定本地 Qwen xhigh，运行于 `validate_local.py` 创建的隔离副本。私有材料只向离线 `research` 智能体开放。开发会话只核对脱敏结果。每次启动复制当时的代码，后续修改的验收范围另列。本轮未联网检索文献，未改全局配置。全部后台任务均已结束。
 

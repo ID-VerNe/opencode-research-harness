@@ -2,6 +2,7 @@
 
 from collections import Counter
 from contextlib import closing
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -65,7 +66,8 @@ def recovery_signals(args, data):
         edits = data.get('recovery', {}).get('user_revisions', [])
         if edits and edits[-1].get('version') == 2 and edits[-1].get('prompt_id') == 2:
             return 'revision'
-    if args.get('prompt_id') == 2 and data.get('prompt_id') == 2 and 'LILAC-S' in data.get('text', ''):
+    if (args.get('prompt_id') == data.get('prompt_id') == 2 and args.get('offset') == data.get('offset') == 1500
+            and 'LILAC-S' in data.get('text', '')):
         return 'constraint'
     if data.get('snapshot_version') != args.get('version') or data.get('current_version') != 2 or 'base_version' in data:
         return
@@ -142,10 +144,37 @@ def check_review_journal(lab, sid, review):
 
 TIMING = '''
 const contextTimes = []
+let peakMessages = 0, peakChars = 0, peakInput = null
+function usageForTurn(messages) {
+  // Do not charge historical assistants to a restarted turn. A lost boundary
+  // or missing token record is unknown, never a zero-cost recovery.
+  const start = messages.findLastIndex(m => m.type === 'user')
+  if (start < 0) return null
+  const turn = messages.slice(start + 1)
+  if (turn.some(m => m.type === 'compaction' && m.status === 'completed')) return null
+  const steps = turn.filter(m => m.type === 'assistant')
+  const counts = steps.map(m => lastPromptTokens([m]))
+  if (!counts.length || counts.some(n => !(n > 0))) return null
+  return { steps: counts.length, peak: Math.max(...counts), total: counts.reduce((a,b) => a+b, 0),
+    cache_read: steps.reduce((n,m) => n+m.tokens.cache.read, 0),
+    cache_write: steps.reduce((n,m) => n+m.tokens.cache.write, 0) }
+}
 async function measuredContext(ctx, params) {
   const start = performance.now()
   const messages = await ctx.session.context(params)
   contextTimes.push(performance.now() - start)
+  peakMessages = Math.max(peakMessages, messages.length)
+  const input = lastPromptTokens(messages)
+  if (input > 0) peakInput = Math.max(peakInput ?? 0, input)
+  let chars = 0
+  for (const m of messages) {
+    if (m.type === 'user' || m.type === 'synthetic') chars += m.text?.length ?? 0
+    if (m.type === 'assistant') for (const p of m.content) {
+      if (p.type === 'text') chars += p.text.length
+      if (p.type === 'tool') chars += p.state.content?.[0]?.text?.length ?? 0
+    }
+  }
+  peakChars = Math.max(peakChars, chars)
   return messages
 }
 '''
@@ -172,7 +201,11 @@ GUARD = '''
       const answer = finalAnswer(messages)
       const report = await checkAnswer(sessionID, answer)
       const assistants = messages.filter(m => m.type === 'assistant')
+      const truncated = assistants.flatMap(m => m.content.filter(p => p.type === 'tool' &&
+        (p.state.metadata?.truncated === true || p.state.truncated === true)))
       const checkpoints = messages.filter(m => m.type === 'compaction' && m.status === 'completed')
+      const batches = messages.slice(messages.findLastIndex(m => m.type === 'user') + 1)
+        .filter(m => m.type === 'assistant').map(m => m.content.filter(p => p.type === 'tool').length).filter(Boolean)
       const times = [...contextTimes].sort((a,b) => a-b)
       const carry = messages.findIndex(m => m.metadata?.researchCarry === 'uncommitted')
       const result = { assistants: assistants.length, matching: assistants.filter(m => same(m.model) && m.agent === 'research').length,
@@ -180,6 +213,11 @@ GUARD = '''
         user_turns: messages.filter(m => m.type === 'user').length,
         research_repairs: messages.filter(m => m.metadata?.researchRepair).length,
         context_ms: contextMs, context_messages: messages.length,
+        context_peak_messages: peakMessages, context_peak_chars: peakChars, peak_prompt_tokens: peakInput,
+        turn_prompt_tokens: usageForTurn(messages), context_total_ms: Number(times.reduce((a,b) => a+b,0).toFixed(2)),
+        platform_truncated: truncated.length, clipped_first_pages: truncated.filter(p =>
+          p.name === 'research_recall' && p.state.input?.version === 1 && p.state.input?.part === 1).length,
+        tool_batches: batches,
         plugin_context_reads: times.length, context_median_ms: Number((times[Math.floor(times.length/2)] ?? 0).toFixed(2)),
         context_max_ms: Number((times.at(-1) ?? 0).toFixed(2)), research_carry: messages.filter(m => m.metadata?.researchCarry).length,
         carry_before_user: carry > 0 && messages[carry-1]?.finish === 'stop' && carry < messages.findLastIndex(m => m.type === 'user'),
@@ -272,6 +310,18 @@ def inject_review_loss(text):
                 report.lost_calls = first.calls'''))
 
 
+def inject_clipped_page(text):
+    """One malformed receipt in a temporary synthetic project, never change the stored snapshot."""
+    entry = '            return { content: JSON.stringify(value) }\n'
+    if text.count(entry) != 1:
+        raise AcceptanceError('cannot install synthetic clipping fixture')
+    return 'let clipped = false\n' + text.replace(entry, '''            if (!clipped && op === 'recall' && value.snapshot_version === 1 && value.part === 1) {
+              clipped = true
+              return { content: JSON.stringify(value).slice(0, 350) + '\\n[fixture-cut] 回执已裁剪。请重新无参回读索引，按 read_budget.part_size 从第 1 段重读。' }
+            }
+''' + entry)
+
+
 def link_samples(lab, aliases):
     """Only expose the current batch. Aliases are not study identifiers."""
     files = sorted((ROOT / 'papers/2026下半年dSERS文章/pdf').glob('*.pdf'))
@@ -285,7 +335,7 @@ def link_samples(lab, aliases):
         os.link(path, target)
 
 
-def prepare(base, real, *, queued=False, compact=False, review_loss=False, staged=False):
+def prepare(base, real, *, queued=False, compact=False, review_loss=False, staged=False, clipped=False):
     import _winapi
     _winapi.CreateJunction(str(ROOT.parent / 'Ichnia'), str(base / 'Ichnia'))
     lab = base / 'ResearchLab'
@@ -301,6 +351,10 @@ def prepare(base, real, *, queued=False, compact=False, review_loss=False, stage
     if text.count('async setup(ctx) {') != 1:
         raise AcceptanceError('Cannot install the local model guard')
     text = text.replace('ctx.session.context({', 'measuredContext(ctx, {')
+    if clipped:
+        if real or queued or compact or review_loss:
+            raise AcceptanceError('clipping fixture must use synthetic recovery only')
+        text = inject_clipped_page(text)
     if review_loss:
         if real or queued or compact:
             raise AcceptanceError('review fault fixture must use synthetic statistics only')
@@ -328,7 +382,7 @@ def prepare(base, real, *, queued=False, compact=False, review_loss=False, stage
 
 def run(lab, prompt, session=None, *, require_review=False, require_stats=False, check_quotes=0, require_queue=False,
          require_opposing=False, distinct_quotes=0, compact_cycle=False, inspect_stats=False, require_text_quote=False,
-        review_loss=False, quote_files=(), synthesis=False, restart=False):
+        review_loss=False, quote_files=(), synthesis=False, restart=False, large=False):
     opencode_bin = os.environ.get('OPENCODE_BIN') or shutil.which('opencode')
     command = [opencode_bin, '--standalone', 'run', '--model', MODEL, '--agent', 'research',
                '--archived', '--format', 'json', '--title', 'Local-acceptance']
@@ -351,6 +405,7 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
     names = {f"{c['providerID']}/{c['id']}#{c['variant']}" for c in calls}
     print(dict(elapsed=round(time.monotonic()-start, 1), code=result.returncode,
                events=dict(Counter(e.get('type') for e in events)), routes=sorted(names),
+               new_requests=dict(Counter(c['kind'] for c in fresh)),
                cumulative_requests=dict(Counter(c['kind'] for c in calls))), flush=True)
     reports = []
     if audit.is_file():
@@ -359,6 +414,8 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
             print('last idle', reports[-1], flush=True)
         audit.unlink()
     allowed = {'research_paper', 'research_know', 'commit_research_state', 'research_recall'}
+    if quote_files:
+        allowed.discard('research_know')
     trace = [e['part'] for e in events if e['type'] == 'tool_use']
     print('tools', [p['tool'] if p['tool'] in allowed else 'other' for p in trace],
           'tool_errors', sum(p['state']['status'] != 'completed' for p in trace), flush=True)
@@ -366,7 +423,7 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
     actions = Counter()
     hints = Counter()
     receipts = Counter()
-    recalled = set()
+    recalled = []
     for item in trace:
         if item['tool'] == 'research_know':
             action = item['state'].get('input', {}).get('action')
@@ -374,29 +431,32 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
         try:
             data = json.loads(item['state'].get('output', ''))
         except (ValueError, TypeError):
-            receipts['paper_' + failed_paper_receipt(item['state']) if item['tool'] == 'research_paper' else 'unreadable'] += 1
+            receipts['paper_' + failed_paper_receipt(item['state']) if item['tool'] == 'research_paper'
+                     else 'commit_unreadable' if item['tool'] == 'commit_research_state' else 'unreadable'] += 1
             continue
         if item['tool'] == 'research_paper':
             kind = paper_receipt(data, item['state'].get('input') or {})
             receipts['paper_' + kind] += 1
         if item['tool'] == 'research_recall':
             if restart and (signal := recovery_signals(item['state'].get('input', {}), data)):
-                recalled.add(signal)
+                recalled.append(signal)
             kind = next((key for key in ('base_version', 'prompt_id', 'observation_id', 'snapshot_version',
                                          'last_answer_review', 'last_answer_check', 'error') if key in data), 'other')
             receipts['recall_' + kind] += 1
         if item['tool'] == 'research_recall' and compact_cycle:
             if data.get('base_version') == 0 and data.get('recovery', {}).get('since_commit') == 1:
-                recalled.add('latest')
+                recalled.append('latest')
             if data.get('observation_id') == 'O1' and 'ORBIT-Z' in data.get('content', ''):
-                recalled.add('source')
+                recalled.append('source')
             if data.get('prompt_id') == 1 and 'VIOLET-Q' in data.get('text', ''):
-                recalled.add('constraint')
+                recalled.append('constraint')
         if item['tool'] == 'research_paper' and data.get('observation_id'):
             hints['fields'] += len(data.get('field_hints', []))
             hints['superscripts'] += len(data.get('superscripts', []))
             hints['inline_powers'] += len(data.get('inline_powers', []))
             hints['layouts'] += int(data.get('layout_available', False))
+        if item['tool'] == 'commit_research_state':
+            receipts['commit_ok' if data.get('committed') is True else 'commit_rejected'] += 1
         if item['tool'] == 'commit_research_state' and data.get('committed') is False:
             error = data.get('error', '')
             tags = ['measurement', 'table_header', 'dimensionless', 'comparator', 'range', 'replicate_type',
@@ -414,14 +474,21 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
             print('rejection categories', [word for word in dict.fromkeys(tags) if word in error] or ['other'])
         if item['tool'] == 'research_recall' and (review := data.get('last_answer_review')):
             reviews.append(review)
-            round_summary = [{k: r.get(k) for k in ('checked', 'verdict', 'revision', 'reject_reason') if r.get(k)}
-                             for r in review.get('rounds', [])]
+            round_summary = []
+            for r in review.get('rounds', []):
+                summary = {k: r[k] for k in ('checked', 'verdict', 'revision') if r.get(k)}
+                if reason := r.get('reject_reason'):
+                    summary['reject_reason'] = next((prefix for prefix in ('missing_required_quotes', 'missing_opposing',
+                        'empty', 'too_long', 'duplicate') if reason.split(':', 1)[0] == prefix), 'audit')
+                round_summary.append(summary)
             print('selection check', {k: review['selection_check'][k] for k in ('checked', 'verdict')} if review.get('selection_check') else None)
             print('candidate checks', {key: dict(quotes=a.get('matched_quotes'), flags=len(a.get('review_flags', [])),
+                                                 error_type_conflicts=len(a.get('interpretation', {}).get('error_type_conflicts', [])),
+                                                 missing_quotes=len(a.get('missing_required_quotes', [])),
                                                  missing=len(a.get('missing_opposing', [])), unbound=len(a.get('numeric_unbound', [])))
                                       for key, a in review.get('candidate_audits', {}).items()})
             print('deep review', {key: review.get(key) for key in ('status', 'checked_version', 'calls', 'lost_calls', 'cumulative_calls', 'selected_checked', 'verdict',
-                                      'last_checked_id', 'unchecked_candidates', 'candidates', 'eligible_candidates', 'selection_attempts',
+                                      'last_checked_id', 'unchecked_candidates', 'unsupported_candidates', 'candidates', 'eligible_candidates', 'selection_attempts',
                                       'resumed_from_round', 'selected_id', 'fallback', 'verification_passed')},
                   'rounds', round_summary)
     if actions:
@@ -453,7 +520,7 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
                 or sum(c['kind'] == 'compaction' for c in fresh) != 1
                 or any(last.get(k) != 1 for k in ('compacted', 'auto_matching', 'resume_count'))
                 or not last.get('recovered_constraint') or not last.get('recovered_source')
-                or recalled != {'latest', 'source', 'constraint'}):
+                or set(recalled) != {'latest', 'source', 'constraint'}):
             raise AcceptanceError('automatic compaction or uncommitted source recovery failed')
     elif reports[-1]['assistants'] != sum(c['kind'] == 'primary' for c in calls):
         raise AcceptanceError('missing or unexpected assistant model')
@@ -463,12 +530,15 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
     if any(c['kind'] not in ('primary', 'compaction') and not (require_review and c['kind'] == 'generate') for c in fresh):
         raise AcceptanceError('unexpected auxiliary model request')
     if restart:
-        answer = '\n'.join(e.get('part', {}).get('text', '') for e in events if e['type'] == 'text')
+        answer = next((e.get('part', {}).get('text', '') for e in reversed(events) if e['type'] == 'text'), '')
         markers = sum(s in answer for s in ('ORBIT-Z', 'COMET-X', 'LILAC-S'))
-        print('restart receipts', sorted(recalled), 'answer markers', markers)
-        if (recalled != {'revision', 'constraint', 'history', 'counterexample'} or
-                markers != 3 or any(p['tool'] != 'research_recall' for p in trace)):
+        print('restart receipts', recalled, 'answer markers', markers)
+        if (recalled != ['revision', 'history', 'counterexample', 'constraint'] or len(trace) != 4
+                or reports[-1].get('tool_batches') != [1]*4 or
+                 markers != 3 or any(p['tool'] != 'research_recall' or p['state']['status'] != 'completed' for p in trace)):
             raise AcceptanceError('missing historical query, counterexample or recovered user revision')
+    if large:
+        check_large_recovery(trace, reports[-1], platform=large == '--platform-clip')
     if require_queue:
         last = reports[-1]
         if (len(reports) != 1 or last.get('user_turns') != 2 or last.get('research_carry') != 1
@@ -535,6 +605,75 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
         if inspect_stats:
             check_review_journal(lab, next(iter(ids)), review)
     return ids.pop()
+
+
+def check_large_recovery(trace, audit, *, platform=False):
+    """Require one clipped page, a fresh index, both complete snapshots and a single intervening commit."""
+    if (audit.get('tool_batches') != [1]*len(trace) or audit.get('version') != 2 or audit.get('status') != 'matched'
+            or any(item['state']['status'] != 'completed' for item in trace)):
+        raise AcceptanceError('large recovery did not use standalone calls or confirm the new version')
+    if audit.get('platform_truncated', 0) != int(platform) or audit.get('clipped_first_pages', 0) != int(platform):
+        raise AcceptanceError('unexpected platform clipping count or page')
+    stream = iter(trace)
+
+    def take(tool='research_recall', cut=False):
+        item = next(stream, None)
+        if not item or item['tool'] != tool:
+            raise AcceptanceError('missing or out-of-order large snapshot receipt')
+        output = item['state']['output']
+        if cut:
+            args = item['state']['input']
+            if (('[fixture-cut]' in output) == platform or args.get('part') != 1 or args.get('version') != 1
+                    or (platform and args.get('part_size') != 16000)):
+                raise AcceptanceError('missing clipped first page')
+            return
+        return json.loads(output)
+
+    initial = take()
+    if initial.get('base_version') != 1 or not initial.get('partial'):
+        raise AcceptanceError('missing first index')
+    take(cut=True)
+    for version in (1, 2):
+        head = take()
+        plan = head.get('read_budget', {})
+        if (head.get('base_version') != version or not head.get('partial') or plan.get('part_size') != 6000
+                or not plan.get('retry_smaller') or not plan.get('fits') or plan.get('confirming') != (version == 2)
+                or plan.get('parts') != (head['state_chars'] + 5999) // 6000
+                or plan.get('estimated_calls') != (plan['parts'] if version == 2 else 2 * plan['parts'] + 2)
+                or (version == 1 and head['state_sha256'] != initial['state_sha256'])):
+            raise AcceptanceError('missing retry plan or confirmation estimate')
+        text = ''
+        for part in range(1, plan['parts']+1):
+            page = take()
+            if (page.get('snapshot_version'), page.get('current_version'), page.get('part'), page.get('part_size'),
+                    page.get('parts')) != (version, version, part, 6000, plan['parts']):
+                raise AcceptanceError('wrong snapshot, order or width')
+            text += page['state_json']
+        if len(text) != head['state_chars'] or hashlib.sha256(text.encode('utf8')).hexdigest() != head['state_sha256']:
+            raise AcceptanceError('large snapshot reassembly failed')
+        print('complete recovery', dict(version=version, chars=len(text), pages=plan['parts'], estimate=plan['estimated_calls']))
+        if version == 1 and take('commit_research_state').get('committed') is not True:
+            raise AcceptanceError('missing recovery commit')
+    if next(stream, None):
+        raise AcceptanceError('unexpected extra recovery call')
+
+
+def seed_large_snapshot(db, question, *, platform=False):
+    """Seed a bounded, multi-page v1 in the disposable fixture via the regular validator."""
+    if db.execute('SELECT count(*) FROM versions').fetchone()[0] or db.execute('SELECT count(*) FROM sources').fetchone()[0] != 1:
+        raise AcceptanceError('unexpected initial synthetic research history')
+    src = bridge.observation(db, 'O1')
+    if src['content'] != 'ORBIT-Z: positive in serum.':
+        raise AcceptanceError('unexpected first synthetic observation')
+    evidence = dict(id='E1', observation_id='O1', kind='observed', url='', locator=src['locator'], quote=src['content'],
+                    claim='血清样本结果为阳性')
+    # In platform mode the entire first page exceeds 50 KiB in UTF-8, while
+    # each 6,000-code-point retry fits. Leave the plugin and platform limits untouched.
+    padding = '😀'*12900 if platform else 'x'*10600
+    patch = dict(requirements=dict(add=[dict(id='R1', status='unresolved', condition='样本是否具有代表性', evidence=['E1'])]),
+                 evidence=dict(add=[evidence]), investigated=dict(add=[dict(path='虚构历史', outcome=padding, revisit_if='复测')]))
+    bridge.process(db, 'commit', dict(base_version=0, patch=patch), question)
+    db.commit()
 
 
 # The fourth study is unavailable in the first round. Keep the answer key in
@@ -621,6 +760,24 @@ def check_synthesis_answer(audit, state):
         raise AcceptanceError('missing cited record, counterevidence, provenance, matrix or gap signal')
 
 
+def ranking_basis(files, req):
+    """Structural check specific to the LOD ranking question. Do not infer equivalence from absent fields."""
+    reports = [dict(e['measurement'], document=path, evidence_id=e['id'])
+               for path, e in files.items() if path.endswith('.pdf') and e['id'] in req['evidence']
+               and e.get('study_role') not in ('duplicate_report', 'review_citation')
+               and e.get('measurement', {}).get('origin') == 'reported']
+    differences = bridge.measurements.condition_differences(reports)
+    print('ranking basis', dict(linked=len(req['evidence']), pdf_reports=len(reports),
+          explicit_differences=list(differences), unit_conversion_pending='unit' in differences))
+    if req['status'] == 'contradicted' and not differences.keys() - {'unit'}:
+        raise AcceptanceError('no explicit cross-paper difference recorded for the rejected comparability condition')
+    if req['status'] == 'supported' and (len(reports) < 2 or differences or any(
+            not re.search(r'\bLOD\b|detection limit|limit of detection|检[测出]限', m['metric'], re.I) or
+            set(bridge.measurements.missing_comparison_fields(m)).intersection(bridge.measurements.COMPARISON_AXES)
+            for m in reports)):
+        raise AcceptanceError('insufficient recorded conditions for a direct ranking')
+
+
 def check_synthesis(versions, view, previous=None):
     state = versions[-1]
     rows = state['evidence']
@@ -635,7 +792,9 @@ def check_synthesis(versions, view, previous=None):
     req = next((r for r in state['requirements'] if r['id'] == 'R1'), None)
     tasks = bridge.follow_up_ids(state)
     matrix = {m['evidence_id']: m for m in view['matrix']}
-    print('synthesis', dict(matrix_rows=len(matrix), opposing=len(bridge.opposing_ids(state)),
+    opposing = bridge.opposing_ids(state)
+    print('synthesis', dict(matrix_rows=len(matrix), opposing=len(opposing),
+          opposing_primary_documents=view['opposing_primary_documents'],
           opposing_documents=view['opposing_documents'], reported_fields=view['reported_field_counts'],
           roles=dict(Counter(e.get('study_role', 'missing') for e in rows)),
           missing_fields=dict(Counter(k for r in matrix.values() for k in r.get('not_recorded', []))),
@@ -643,6 +802,21 @@ def check_synthesis(versions, view, previous=None):
           investigated=len(state['investigated']), condition=req['status'] if req else None))
     if not req or not tasks.intersection(e['id'] for e in rows) or not matrix:
         raise AcceptanceError('missing comparison question, linked gap or reported measurement')
+    # Derive expected document groups from this fixture's known pairing, independently of compare().
+    expected_groups = {}
+    primary_groups = set()
+    for path, e in files.items():
+        if e['id'] in opposing:
+            group = 'A.pdf' if path == 'A/full.md' else path
+            expected_groups.setdefault(group, set()).add(e['id'])
+            if e.get('study_role') == 'primary_study':
+                primary_groups.add(group)
+    if (view['opposing_records'] != len(opposing) or view['opposing_documents'] != len(expected_groups)
+            or view['opposing_primary_documents'] != len(primary_groups)
+            or len(view['opposing_groups']) != len(expected_groups)
+            or {frozenset(g) for g in view['opposing_groups']} != {frozenset(g) for g in expected_groups.values()}):
+        raise AcceptanceError('incorrect counterevidence grouping')
+    ranking_basis(files, req)
     for name, e in files.items():
         if not e.get('study_role') or not re.fullmatch(re.escape(name) + (r' p\.1' if name.endswith('.pdf') else '')
                                                         + r' chars 1-\d+', e['locator']):
@@ -659,12 +833,17 @@ def check_synthesis(versions, view, previous=None):
         new_id = files['C.pdf']['id']
         notes = [r['outcome'] for r in state['investigated'] if r not in previous['investigated']]
         paired = {files[k]['id'] for k in ('A.pdf', 'A/full.md')}
+        checks = dict(condition_preserved=req['condition'] == earlier['condition'],
+                      new_study_linked=new_id in req['evidence'],
+                      outcome_linked=any(new_id in bridge.REFERENCE.findall(note) and re.search(r'\w', bridge.REFERENCE.sub('', note))
+                                          for note in notes),
+                      companion_paired=any(set(g) == paired for g in view['shared_source_groups']),
+                      companion_role=files['A/full.md']['study_role'] == 'duplicate_report')
         print('revision checks', dict(status_changed=earlier['status'] != req['status'],
-              new_opposing=new_id in bridge.opposing_ids(state), new_study_linked=new_id in req['evidence']))
-        if (req['condition'] != earlier['condition'] or new_id not in req['evidence']
-                or not any(new_id in bridge.REFERENCE.findall(note) and bridge.REFERENCE.sub('', note).strip() for note in notes)
-                or not any(set(g) == paired for g in view['shared_source_groups'])):
-            raise AcceptanceError('missing linked revision, changed question or incorrect companion grouping')
+              new_opposing=new_id in opposing, **checks))
+        failed = [key for key, ok in checks.items() if not ok]
+        if failed:
+            raise AcceptanceError('failed revision checks: ' + ', '.join(failed))
 
 
 def report(lab, session, *, require_stats=False, scenario=None, previous=None):
@@ -738,11 +917,36 @@ def report(lab, session, *, require_stats=False, scenario=None, previous=None):
 
 def main(mode):
     with tempfile.TemporaryDirectory(prefix='local-acceptance-', dir=ROOT.parent) as tmp:
+        sources = ('.opencode/plugins/ichnia.js', 'bridge.py', 'measurements.py', 'validate_local.py', '.opencode/agents/research.md')
+        fingerprints = {Path(name).name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()[:12] for name in sources}
         lab = prepare(Path(tmp), mode in ('--two-papers', '--three-papers'), staged=mode == '--three-papers',
-                      queued=mode == '--queued', compact=mode == '--compact',
-                      review_loss=mode == '--deep-loss')
+                       queued=mode == '--queued', compact=mode == '--compact',
+                       review_loss=mode == '--deep-loss', clipped=mode == '--large-recovery')
+        print('launch sources', mode, fingerprints, flush=True)
         if mode == '--pilot':
             run(lab, '不联网，不提交。仅调用 research_recall 回读一次，答版本号。')
+            return
+        if mode in ('--large-recovery', '--platform-clip'):
+            platform = mode == '--platform-clip'
+            (lab / 'papers/a.txt').write_text('ORBIT-Z: positive in serum.', encoding='utf8')
+            first = '不联网，不提交。仅调用 research_paper 读一次 a.txt。只答已读。'
+            sid = run(lab, first)
+            path = lab / '.research' / (sid+'.sqlite3')
+            with closing(sqlite3.connect(path.as_uri()+'?mode=rw', uri=True)) as db:
+                db.row_factory = sqlite3.Row
+                seed_large_snapshot(db, first, platform=platform)
+            first_page = 'version=1,part=1,part_size=16000' if platform else 'version=1,part=1'
+            second = (f'不联网。测试大快照续研，所有工具逐次单独调用，不并行。先无参回读，再读 {first_page}。'
+                      '回执被裁剪时重新无参取索引，按 read_budget.part_size=6000 从 part=1 逐段读完。'
+                      '完整回读后只提交一次增量，next_checks.add 仅加 [E1] 复测血清。再无参回读并按相同方法逐段读完 v2。'
+                      '终答只写 E1 的整行直接引文和紧邻的编号，省略解释。')
+            run(lab, second, sid, large=mode, check_quotes=1, quote_files=('a.txt',))
+            with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
+                versions = [json.loads(r[0]) for r in db.execute('SELECT state FROM versions ORDER BY version')]
+                if (len(versions) != 2 or versions[1] != versions[0] | dict(next_checks=['[E1] 复测血清'])
+                        or [r[0] for r in db.execute('SELECT text FROM user_prompts ORDER BY id')] != [first, second]):
+                    raise AcceptanceError('unintended change to recovered history')
+            report(lab, sid)
             return
         if mode == '--resume':
             (lab / 'papers/a.txt').write_text('ORBIT-Z: positive in serum.', encoding='utf8')
@@ -756,14 +960,21 @@ def main(mode):
                       '更新 R1 为 contradicted，evidence 只列反例。' + format_rule +
                       '以下为无关占位：' + 'x'*1500 + '。约束代号：LILAC-S。')
             run(lab, second, sid, check_quotes=1, quote_files=('b.txt',))
-            third = ('不联网，不提交。仅用 research_recall 各一次：先无参回读；再用 version=1 和 query=ORBIT-Z 查历史；'
+            uri = (lab / '.research' / (sid+'.sqlite3')).as_uri()+'?mode=ro'
+            with closing(sqlite3.connect(uri, uri=True)) as db:
+                before = db.execute('SELECT version,state FROM versions ORDER BY version').fetchall()
+            third = ('不联网，不提交。以下四步依次单独调用 research_recall 各一次，等回执再做下一步，不并行：先无参回读；再用 version=1 和 query=ORBIT-Z 查历史；'
                      '再用 version=2 和 opposing_only=true 查反例；最后用 prompt_id=2、offset=1500 取回约束代号。'
                      '只答历史样本代号、反例样本代号和约束代号。')
             run(lab, third, sid, restart=True)
-            with closing(sqlite3.connect((lab / '.research' / (sid+'.sqlite3')).as_uri()+'?mode=ro', uri=True)) as db:
+            with closing(sqlite3.connect(uri, uri=True)) as db:
                 questions = [r[0] for r in db.execute('SELECT text FROM user_prompts ORDER BY id')]
-                versions = [json.loads(r[0]) for r in db.execute('SELECT state FROM versions ORDER BY version')]
+                if before != db.execute('SELECT version,state FROM versions ORDER BY version').fetchall():
+                    raise AcceptanceError('read-only restart modified historical versions')
+                versions = [json.loads(r[1]) for r in before]
                 if (questions != [first, second, third] or len(versions) != 2 or bridge.opposing_ids(versions[1]) != {'E2'}
+                        or db.execute('SELECT count(*) FROM sources').fetchone()[0] != 2
+                        or [r['status'] for s in versions for r in s['requirements'] if r['id'] == 'R1'] != ['unresolved', 'contradicted']
                         or len(versions[0]['evidence']) != 1 or versions[0]['evidence'][0] not in versions[1]['evidence']):
                     raise AcceptanceError('research history or constraints changed across restart')
             report(lab, sid)
@@ -771,7 +982,8 @@ def main(mode):
         if mode == '--three-papers':
             rules = ('每个新文件只存一条相关短原文，按证据标 study_role（不明用 unspecified）。'
                      '优先按同条原文和 field_hints 核对作者报告的检测限 measurement，不能借用其他来源。'
-                     '同条原文明示分析物、基质、方法时另填 analyte、matrix、method，未明确时不要猜测。'
+                     '同条原文明示分析物、基质、方法时另填 analyte、matrix、method，允许重复使用 condition 中的原词，未明确时不要猜测。'
+                     'R1 只评价直接排名。缺条件用 unresolved。仅有单位写法不同须先核对换算，不算实验条件相异。只有不同 PDF 同一分项明示相异条件时才考虑 contradicted，指出字段及编号。'
                      '不可靠的数字填 unbound_reason。next_checks 用 [E编号] 关联研究空白。单独提交再回读。'
                      '终答前两行逐条复制两个新文件的 citation_examples 直接引文及编号。其余行不用双引号。'
                      '对照分析物、基质、方法、浓度与统计定义，逐篇标号，说明独立性、比较局限和待查项。')
@@ -781,8 +993,9 @@ def main(mode):
             first = report(lab, sid, scenario='synthesis')
             link_samples(lab, {'C.pdf': 1, 'A/full.md': 0})
             run(lab, '不联网。先单独回读。只追加 C.pdf 物理第一页和 A/full.md 首段各一次，后者是 A 配套文本，核对写法与单位，不能重复计数。'
-                '保留旧证据和 R1 的 condition 原文。更新 R1 的 evidence 纳入 C，按证据决定是否改变判断；'
-                '用 investigated.add 的 outcome 引用 C 的 [E编号] 并写明改变或保留判断的依据。不要预设有反例。' + rules,
+                'A/full.md 标 duplicate_report，仅用来交叉核对。保留旧证据，逐字复制回读的 R1.condition（包括标点）。'
+                '按证据决定是否改变判断，更新 R1.evidence 纳入 C。不要预设有反例。'
+                '在 investigated.add 新增一条，outcome 字符串以 C 的实际方括号编号开头，后接改变或保留判断的理由。' + rules,
                 sid, check_quotes=2, quote_files=('C.pdf', 'A/full.md'), synthesis=True)
             report(lab, sid, scenario='synthesis', previous=first)
             return
@@ -862,7 +1075,7 @@ def main(mode):
 
 
 if __name__ == '__main__':
-    modes = ('--pilot', '--stats', '--deep', '--deep-loss', '--queued', '--compact', '--resume',
+    modes = ('--pilot', '--stats', '--deep', '--deep-loss', '--queued', '--compact', '--resume', '--large-recovery', '--platform-clip',
              '--dsers-synth', '--four-synth', '--two-papers', '--three-papers')
     if len(sys.argv) != 2 or sys.argv[1] not in modes:
         sys.exit('Explicit opt-in: ' + ', '.join(modes))

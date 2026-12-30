@@ -299,7 +299,14 @@ test('a large state needs a latest index and one complete ordered series before 
   const after = { base_version: 1, patch: { next_checks: { add: ['最后一项'] } } }
   const truncated = step(b)
   truncated.content[0].state.content[0].text = '{'
+  const flagged = step(b)
+  flagged.content[0].state.truncated = true
+  const platformCut = step(b)
+  platformCut.content[0].state.metadata = { truncated: true }
+  const unrelated = step({ ...b, state_json: 'x'.repeat([...b.state_json].length) })
   for (const history of [[index], [step(a), step(b), step(c)], [index, step(a), step(c)],
+    [index, step(a), flagged, step(c)], [index, step(a), platformCut, step(c)], [index, step(a), unrelated, step(c)],
+    [index, step({ snapshot_version: 1, matches: [{ id: 'E1' }] })],
     [index, step(a), step(b), step(b), step(c)], [index, step(a), step(await get(2, 5900)), step(c)],
     [index, step(a, b), step(c)], [index, step(a), step({ ...b, current_version: 2 }), step(c)],
     [index, step(a), step({ ...b, snapshot_version: 2 }), step(c)], [index, step(a), truncated, step(c)],
@@ -326,7 +333,13 @@ test('a large state needs a latest index and one complete ordered series before 
   assert.equal(short.estimated_calls, 4)
   transcripts.set(id, [prompt, commit, index, step(a)])
   assert.equal((await run('research_paper', { file: 'test.md' }, id)).blocked, true)
-  transcripts.get(id).push(step(b), step(c))
+  transcripts.get(id).push(platformCut)
+  const retry = await run('research_recall', {}, id)
+  assert.equal(retry.read_budget.retry_smaller, true)
+  assert.equal(retry.read_budget.part_size, 6000)
+  assert.equal(retry.read_budget.confirming, true)
+  assert.equal(retry.read_budget.estimated_calls, 3)
+  transcripts.get(id).push(step(retry), step(a), step(b), step(c))
   assert.equal((await run('commit_research_state', after, id)).committed, true)
 })
 
