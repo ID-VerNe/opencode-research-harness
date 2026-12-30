@@ -1,4 +1,5 @@
 .research/
+.know/
 papers/*
 !papers/demo.md
 __pycache__/

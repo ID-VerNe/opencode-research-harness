@@ -65,7 +65,7 @@ def prepare(base, real):
     lab = base / 'ResearchLab'
     papers = lab / 'papers'
     papers.mkdir(parents=True)
-    for name in ('requirements.txt', 'bridge.py', 'measurements.py', 'opencode.jsonc'):
+    for name in ('requirements.txt', 'bridge.py', 'measurements.py', 'know_layer.py', 'opencode.jsonc'):
         shutil.copyfile(ROOT / name, lab / name)
     for name in ('agents', 'commands'):
         shutil.copytree(ROOT / '.opencode' / name, lab / '.opencode' / name)
@@ -117,7 +117,7 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False)
         if reports:
             print('last idle', reports[-1], flush=True)
         audit.unlink()
-    allowed = {'research_paper', 'commit_research_state', 'research_recall'}
+    allowed = {'research_paper', 'research_know', 'commit_research_state', 'research_recall'}
     trace = [e['part'] for e in events if e['type'] == 'tool_use']
     print('tools', [p['tool'] if p['tool'] in allowed else 'other' for p in trace],
           'tool_errors', sum(p['state']['status'] != 'completed' for p in trace), flush=True)

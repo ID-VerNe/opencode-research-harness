@@ -25,6 +25,7 @@
 - **Issue #1 / #3 / #5 / #2 修复后真实本地 Qwen 复测（2026-12-30，本机 PowerShell）**：
   1. **`--dsers-synth`（390.7 秒，对比修复前 684.7 秒降 43%）**：19/19 主请求与 19/19 助手记录匹配指定路由（请求数由 29 降至 19），`tool_errors=0`，`context_ms=10.37 ms`；v2 **4/4 数值引文全部绑定（`bound=4`、`unbound=0`）**。
   2. **`--two-papers`（356.6 秒 + 189.6 秒，第 2 轮对比修复前 320.6 秒降 41%）**：23/23 主请求与 23/23 助手记录匹配指定路由；**首次在真实私有双栏 PDF 上完成结构化统计绑定（`bound=1/2`）**，第 2 轮重启续研 `status=matched`（3 处直接引文、0 `issues`、0 `flags`、`unbound_no_reason=0`、原证据 2/2 保留）。两轮中均暴露一条 `['科学计数法']` 拒绝，随后已补齐 `pypdf` 纯文本 `10-13`/`10−15`、LaTeX `$a \times 10^{-b}$` 与 HTML `10<sup>-b</sup>` 解析并扩充英文 Pydantic/Ichnia 拒绝标签（离线 Python **29/29** 通过）。
+  3. **Issue #6 `paper-tools/know` 接入与零手动入库流水线（已实现，离线 Python 30/30、Node 5/5 通过，尚未真实模型实测）**：新增 [know_layer.py](know_layer.py) 与 [prep_papers.py](prep_papers.py)，在 `bridge.py` 与 `ichnia.js` 注册静态工具 `research_know`（`validate`/`sync`/`search`/`read_anchor`/`paper`/`flag`/`verify_quote`，读检索走基础 Python 短路径，不破坏 KV Cache）；`启动科研模式.cmd` 启动前自动执行零 LLM 增量索引；同步补充连续 `measurement` 失败 2 次自动退让为普通引文 + `unbound_reason` 的引导。
 
 ## 上一轮续研开发与验收
 

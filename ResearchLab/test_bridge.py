@@ -12,6 +12,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 import bridge
+import know_layer
 import validate_local
 
 
@@ -22,6 +23,8 @@ class ResearchTests(unittest.TestCase):
         root = Path(directory.name).resolve()
         self.enterContext(patch.object(bridge, 'ROOT', root))
         self.enterContext(patch.object(bridge, 'PAPERS', root / 'papers'))
+        self.enterContext(patch.object(know_layer, 'ROOT', root))
+        self.enterContext(patch.object(know_layer, 'PAPERS', root / 'papers'))
         bridge.PAPERS.mkdir()
 
     def call(self, op, args, session='ses_test'):
@@ -835,6 +838,69 @@ class ResearchTests(unittest.TestCase):
         req = dict(id='R1', condition='科学计数法解析', status='supported', evidence=['E1', 'E2', 'E3', 'E4'])
         self.call('commit', dict(base_version=0, patch=dict(requirements=dict(add=[req]), evidence=dict(add=ev_list))))
         self.assertEqual(self.call('recall', {})['comparison']['bound'], 4)
+
+    def test_know_layer_sync_search_anchor_verify_and_flag(self):
+        # 1. Drop a Markdown paper, a PDF, and a paper-prep doi_map.json into papers/
+        (bridge.PAPERS / 'study_a.md').write_text(
+            '# Digital SERS Assay\n\n'
+            'The dSERS platform achieved an LOD of 1.2 fM for miRNA-21 in 10% human serum (10.1021/acsnano.test1).\n\n'
+            '中文对照实验表明血清基质存在干扰。\n', encoding='utf8')
+        (bridge.PAPERS / 'doi_map.json').write_text(json.dumps([
+            dict(stem='study_a', doi='10.1021/acsnano.test1', canonical_title='Digital SERS Assay', year=2026, verified=True)
+        ]), encoding='utf8')
+        writer = PdfWriter()
+        self.add_text_page(writer, b'PDF baseline achieved 0.85 AUC on external cohort.')
+        writer.write(bridge.PAPERS / 'study_b.pdf')
+
+        # 2. Incremental sync (1st indexes 2, 2nd skips 2)
+        s1 = self.call('know', dict(action='sync'))
+        self.assertEqual((s1['indexed'], s1['skipped'], s1['total_papers']), (2, 0, 2))
+        s2 = self.call('know', dict(action='sync'))
+        self.assertEqual((s2['indexed'], s2['skipped']), (0, 2))
+        val = self.call('know', dict(action='validate'))
+        self.assertTrue(val['ready'])
+        self.assertEqual(val['papers'], 2)
+
+        # 3. English FTS5 search + 2-char CJK LIKE fallback
+        en_hits = self.call('know', dict(action='search', query='miRNA-21'))
+        self.assertTrue(en_hits['hits'])
+        self.assertEqual(en_hits['hits'][0]['doi'], '10.1021/acsnano.test1')
+        self.assertEqual(en_hits['hits'][0]['identity_status'], 'clean')
+        cjk_hits = self.call('know', dict(action='search', query='干扰'))
+        self.assertTrue(cjk_hits['hits'])
+
+        # 4. read_anchor creates a session O observation that commits & audits cleanly
+        cite = en_hits['hits'][0]['cite']
+        obs = self.call('know', dict(action='read_anchor', cite=cite, context_window=0))
+        self.assertRegex(obs['observation_id'], r'^O\d+$')
+        ev = dict(id='E1', observation_id=obs['observation_id'], kind='observed', url='',
+                  locator=obs['locator'], claim='miRNA-21 LOD',
+                  quote='The dSERS platform achieved an LOD of 1.2 fM for miRNA-21 in 10% human serum (10.1021/acsnano.test1).')
+        req = dict(id='R1', condition='锚点回读入证', status='supported', evidence=['E1'])
+        self.call('commit', dict(base_version=0, patch=dict(requirements=dict(add=[req]), evidence=dict(add=[ev]))))
+        audit = self.call('audit', dict(version=1, text='“The dSERS platform achieved an LOD of 1.2 fM”[E1]'))
+        self.assertEqual(audit['status'], 'matched')
+
+        # 5. verify_quote checks a draft claim against local corpus
+        ver = self.call('know', dict(action='verify_quote', quote='achieved an LOD of 1.2 fM for miRNA-21'))
+        self.assertEqual(ver['status'], 'matched')
+        self.assertEqual(ver['matches'][0]['cite'], cite)
+
+        # 6. flag marks a know claim without deleting it
+        conn = know_layer.connect()
+        try:
+            with conn:
+                cur = conn.execute(
+                    'INSERT INTO claims(paper_id,concept,quote,anchor,heading_path,model,prompt_id) VALUES (?,?,?,?,?,?,?)',
+                    ('study_a', 'lod', '1.2 fM', obs['anchor'], 'Digital SERS Assay', 'test', 'v2'),
+                )
+                cid = cur.lastrowid
+        finally:
+            conn.close()
+        flagged = self.call('know', dict(action='flag', claim_id=cid, note='需核对独立重复次数'))
+        self.assertTrue(flagged['flagged'])
+        info = self.call('know', dict(action='paper', paper_id='study_a'))
+        self.assertEqual(info['claims'][0]['conflicting'], '需核对独立重复次数')
 
 
 if __name__ == '__main__':

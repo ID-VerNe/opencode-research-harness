@@ -13,6 +13,7 @@ ROOT = Path(__file__).resolve().parent
 if __name__ == '__main__':
     sys.path.insert(0, str(ROOT))  # uv launches the bridge with -I.
 import measurements
+import know_layer
 
 PAPERS = ROOT / 'papers'
 HARNESS = ROOT.parent / 'Ichnia' / 'harness'
@@ -535,6 +536,31 @@ def validate_delta(research, runtime, args):
     return merged
 
 
+def know_op(db, args):
+    action = args.get('action')
+    if action == 'validate':
+        return know_layer.validate_kb()
+    if action == 'sync':
+        return know_layer.sync_papers(papers_dir=PAPERS, db_path=know_layer.default_db_path())
+    if action == 'search':
+        return know_layer.search_kb(args.get('query', ''), limit=args.get('limit', 10))
+    if action == 'paper':
+        return know_layer.get_paper_info(args.get('paper_id', ''))
+    if action == 'flag':
+        return know_layer.flag_claim(args.get('claim_id'), args.get('note', ''))
+    if action == 'verify_quote':
+        return know_layer.verify_quote(args.get('quote', ''), paper_id=args.get('paper_id'), limit=args.get('limit', 5))
+    if action == 'read_anchor':
+        res = know_layer.read_anchor(
+            cite=args.get('cite'), paper_id=args.get('paper_id'),
+            anchor=args.get('anchor'), context_window=args.get('context_window', 1),
+        )
+        # Record the retrieved paragraph as a session observation so commit_research_state & audit can cite it directly.
+        source = record(db, 'paper', res['locator'], '', res['content'])
+        return source | {k: v for k, v in res.items() if k not in ('locator', 'content')}
+    raise ValueError('know.action 须为 validate、sync、search、read_anchor、paper、flag 或 verify_quote。')
+
+
 def process(db, op, args, question=None):
     db.executescript('''
         CREATE TABLE IF NOT EXISTS sources(id INTEGER PRIMARY KEY, kind TEXT, locator TEXT,
@@ -552,6 +578,8 @@ def process(db, op, args, question=None):
           recorded TEXT DEFAULT CURRENT_TIMESTAMP);
     ''')
     db.execute('BEGIN' if op in ('recall', 'audit', 'resume') else 'BEGIN IMMEDIATE')
+    if op == 'know':
+        return know_op(db, args)
     if op == 'paper':
         from pypdf.errors import PyPdfError
         try:

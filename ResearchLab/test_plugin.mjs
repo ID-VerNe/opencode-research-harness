@@ -25,7 +25,7 @@ before(async () => {
   await mkdir(join(root, 'papers'))
   await writeFile(join(root, 'papers', 'test.md'), '样本 30 人。')
   await symlink(fileURLToPath(new URL('../Ichnia/', import.meta.url)), join(fixture, 'Ichnia'), 'junction')
-  for (const file of ['bridge.py', 'measurements.py', 'requirements.txt']) {
+  for (const file of ['bridge.py', 'measurements.py', 'know_layer.py', 'requirements.txt']) {
     await copyFile(new URL(file, import.meta.url), join(root, file))
   }
   const path = join(dir, 'ichnia.mjs')
@@ -71,7 +71,7 @@ const result = (name, value) => ({ role: 'tool', content: [
 ] })
 
 test('research tools and system prompt stay static across steps and isolate coding/MCP/global instructions', () => {
-  const regular = ['commit_research_state', 'question', 'research_paper', 'research_recall', 'skill', 'websearch']
+  const regular = ['commit_research_state', 'question', 'research_know', 'research_paper', 'research_recall', 'skill', 'websearch']
   const recalled = result('research_recall', { base_version: 0, state: null, latest_sources: [] })
   const turn = [user('查公开论文'), recalled]
   const rawSystem = [
@@ -172,6 +172,18 @@ test('checkpoint gates at execution time without mutating outgoing tools, system
   const exhausted = await run('commit_research_state', { base_version: 0, patch: {} }, id)
   assert.equal(exhausted.blocked, true)
   assert.match(exhausted.error, /预算耗尽/)
+
+  // research_know sync -> search -> read_anchor produces an observation_id usable for commit
+  transcripts.set(id, [prompt])
+  const synced = await run('research_know', { action: 'sync' }, id)
+  assert.equal(synced.synced, true)
+  assert.ok(synced.total_papers >= 1)
+  const found = await run('research_know', { action: 'search', query: '样本' }, id)
+  assert.equal(found.ready, true)
+  assert.ok(found.hits.length >= 1)
+  const anchored = await run('research_know', { action: 'read_anchor', cite: found.hits[0].cite }, id)
+  assert.match(anchored.observation_id, /^O\d+$/)
+  assert.match(anchored.content, /样本 30 人/)
 })
 
 test('only a completed compaction restores the same research session, without authorizing commits', async () => {

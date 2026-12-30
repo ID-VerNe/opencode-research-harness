@@ -18,7 +18,8 @@
 | --- | --- |
 | `ResearchLab/.opencode/agents/research.md`、`.opencode/commands/` | 研究流程、权限与四条命令。`ResearchLab/opencode.jsonc` 只在该项目设置默认智能体。 |
 | `ResearchLab/.opencode/plugins/ichnia.js` | 限定研究工具，提取回读记录与上一轮实际回答，通过标准输入调用 Python。 |
-| `ResearchLab/bridge.py` | 读 PDF、MD、TXT，保存来源和状态版本，调用 Ichnia 原版校验，复核引文与历史快照。 |
+| `ResearchLab/bridge.py` | 读 PDF、MD、TXT，保存来源和状态版本，调用 Ichnia 原版校验，复核引文与历史快照，桥接 `research_know`。 |
+| `ResearchLab/know_layer.py`、`prep_papers.py` | 接入 `paper-tools/know` 的零 LLM 增量段落索引、FTS5/CJK 检索、`cite://` 锚点回读、草稿引文核对与可选离线预处理编排。 |
 | `ResearchLab/measurements.py` | 校验可选 measurement，区分报告与计算，按同名条件指标提示差异。 |
 | `ResearchLab/validate_local.py` | 显式运行的本地 Qwen 验收脚本。先看 VALIDATION，私有材料不得进入联网实验。 |
 | `ResearchLab/benchmark_local.py` | 临时库性能基准，使用虚构数据，无需模型。 |

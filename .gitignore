@@ -1,9 +1,11 @@
 # Upstream reference repositories (kept independent)
 Ichnia/
 opencode/
+paper-tools/
 
 # Private research papers & local session databases
 ResearchLab/.research/
+ResearchLab/.know/
 ResearchLab/papers/*
 !ResearchLab/papers/demo.md
 
