@@ -59,10 +59,10 @@ before(async () => {
   })
 })
 
-function context(messages, agent = 'research') {
-  const event = { agent, messages, system: [], tools: { ...tools, websearch: {}, question: {}, shell: {} } }
+function context(messages, agent = 'research', system = []) {
+  const event = { agent, messages, system: [...system], tools: { ...tools, websearch: {}, question: {}, skill: {}, shell: {} } }
   hooks.context(event)
-  return { tools: Object.keys(event.tools).sort(), reminders: event.system.filter(p => p.text.includes('请先单独')).length }
+  return { tools: Object.keys(event.tools).sort(), system: event.system }
 }
 
 const user = text => ({ role: 'user', content: [{ type: 'text', text }] })
@@ -70,18 +70,35 @@ const result = (name, value) => ({ role: 'tool', content: [
   { type: 'tool-result', name, result: { type: 'text', value: JSON.stringify(value) } },
 ] })
 
-test('research tools remain visible across reminders, offline requests and checks restrict tools', () => {
-  const regular = ['commit_research_state', 'question', 'research_paper', 'research_recall', 'websearch']
+test('research tools and system prompt stay static across steps and isolate coding/MCP/global instructions', () => {
+  const regular = ['commit_research_state', 'question', 'research_paper', 'research_recall', 'skill', 'websearch']
   const recalled = result('research_recall', { base_version: 0, state: null, latest_sources: [] })
   const turn = [user('查公开论文'), recalled]
-  assert.deepEqual(context([]), { tools: regular, reminders: 1 })
-  assert.deepEqual(context([turn[0]]), { tools: regular, reminders: 1 })
-  assert.deepEqual(context(turn), { tools: regular, reminders: 0 })
-  assert.deepEqual(context([...turn, result('commit_research_state', { committed: true })]).tools, regular)
-  assert.equal(context([...turn, user('续研')]).reminders, 1)
+  const rawSystem = [
+    { type: 'text', text: 'You are an AI agent running in OpenCode, a coding agent harness.\n# Working in codebases\n- style' },
+    { type: 'text', text: '<mcp_instructions>\n  <server name="wincontrol">do gui</server>\n</mcp_instructions>' },
+    { type: 'text', text: `Instructions from: C:/Users/dev/.config/opencode/AGENTS.md\ncoding rules\n\nInstructions from: ${join(root, 'AGENTS.md')}\nlab rules` },
+    { type: 'text', text: "Today's date: Wed Dec 30 2026" },
+  ]
+  const step1 = context([turn[0]], 'research', rawSystem)
+  const step2 = context(turn, 'research', rawSystem)
+  const step3 = context([...turn, result('commit_research_state', { committed: true, base_version: 1 })], 'research', rawSystem)
+  assert.deepEqual(step1.tools, regular)
+  assert.deepEqual(step2.tools, regular)
+  assert.deepEqual(step3.tools, regular)
+  // KV cache preservation: system prompt is byte-for-byte identical across steps within the turn.
+  assert.deepEqual(step1.system, step2.system)
+  assert.deepEqual(step2.system, step3.system)
+  const sysText = step1.system.map(p => p.text).join('\n')
+  assert.match(sysText, /ResearchLab/)
+  assert.doesNotMatch(sysText, /coding agent harness|Working in codebases|<mcp_instructions>|coding rules/)
+  assert.match(sysText, /lab rules/)
+  assert.match(sysText, /Today's date/)
   assert.deepEqual(context([user('[research-check]'), recalled]).tools, ['question', 'research_recall'])
   assert.ok(!context([user('不联网'), recalled]).tools.includes('websearch'))
-  assert.deepEqual(context(turn, 'build').tools, ['question', 'shell', 'websearch'])
+  const buildCtx = context(turn, 'build', rawSystem)
+  assert.deepEqual(buildCtx.tools, ['question', 'shell', 'skill', 'websearch'])
+  assert.equal(buildCtx.system.length, rawSystem.length)
 })
 
 async function run(name, args, id = sessionID) {
@@ -102,56 +119,59 @@ test('only a completed research search saves individually numbered snippets', as
   await assert.rejects(tools.research_recall.execute({}, { agent: 'build', sessionID }))
 })
 
-test('checkpoint suspends collection and folds only after successful commit plus recall', () => {
+test('checkpoint gates at execution time without mutating outgoing tools, system, or prior messages', async () => {
+  const id = 'ses_gate'
   const sources = Array.from({ length: 6 }, (_, i) => result('research_paper', {
     observation_id: `O${i + 1}`, content: 'x'.repeat(1500),
   }))
   const messages = [user('查找证据'), ...sources]
-  assert.ok(!context(messages).tools.includes('research_paper'))
-  assert.ok(!context(messages).tools.includes('websearch'))
-  const first = () => JSON.parse(sources[0].content[0].result.value)
-  messages.push(result('commit_research_state', { committed: false }))
-  assert.ok(!context(messages).tools.includes('research_paper'))
+  const before = sources[0].content[0].result.value
+  const c1 = context(messages)
+  assert.ok(c1.tools.includes('research_paper'))
   messages.push(result('commit_research_state', { committed: true, base_version: 1 }))
-  assert.ok(!context(messages).tools.includes('research_paper'))
-  assert.equal(first().content.length, 1500)
   messages.push(result('research_recall', { base_version: 1, state: {} }))
-  assert.ok(context(messages).tools.includes('research_paper'))
-  assert.deepEqual(first().observation_ids, ['O1'])
-  assert.equal(first().folded_at, 1)
-})
+  const c2 = context(messages)
+  assert.deepEqual(c1.tools, c2.tools)
+  assert.equal(sources[0].content[0].result.value, before)
 
-test('checkpoint limits, recovery and failed batch confirmation', () => {
-  const recalled = result('research_recall', { base_version: 0, state: null })
-  const six = Array.from({ length: 6 }, () => result('research_paper', { observation_id: 'O1', content: 'x'.repeat(2000) }))
-  const steps = [user('离线'), ...six]
-  assert.deepEqual(context(steps).tools, ['research_recall'])
-  steps.push(recalled)
-  assert.deepEqual(context(steps).tools, ['commit_research_state'])
-  const error = result('commit_research_state', { committed: false, error: 'wrong quote' })
-  assert.deepEqual(context([...steps, error]).tools, ['commit_research_state'])
-  assert.deepEqual(context([...steps, error, error, error, error]).tools, ['commit_research_state'])
-  assert.deepEqual(context([...steps, ...Array(6).fill(error)]).tools, [])
-  assert.deepEqual(context([user('研究'), ...Array(36).fill(recalled)]).tools, [])
-  assert.ok(!context([user('不提交'), ...six]).tools.includes('commit_research_state'))
-  steps.push(result('commit_research_state', { committed: true, base_version: 1 }))
-  const latest = result('research_recall', { base_version: 1, state: {} })
-  steps.push({ role: 'tool', content: [...latest.content, ...recalled.content] })
-  assert.deepEqual(context(steps).tools, ['research_recall'])
-  assert.match(six[0].content[0].result.value, /xxxx/)
-  assert.ok(context([...steps, latest]).tools.includes('research_paper'))
-  assert.match(six[0].content[0].result.value, /folded_at/)
-  const full = { base_version: 1, state: { note: 'x'.repeat(2000) } }
-  const earlier = result('research_recall', full)
-  const later = result('research_recall', full)
-  const other = result('research_recall', { ...full, base_version: 2 })
-  context([earlier, user('续研'), later, other])
-  assert.match(earlier.content[0].result.value, /duplicate_read/)
-  assert.match(later.content[0].result.value, /xxxx/)
-  assert.match(other.content[0].result.value, /xxxx/)
-  // Large total context (>= 120k chars) with an open source triggers checkpoint before compaction.
-  const heavy = [user('a'.repeat(120000)), recalled, result('research_paper', { observation_id: 'O2', content: 'short' })]
-  assert.deepEqual(context(heavy).tools, ['commit_research_state'])
+  const assistant = (...content) => ({ type: 'assistant', agent: 'research', model, finish: 'tool-calls', content })
+  const call = (name, data) => ({ type: 'tool', name, state: { status: 'completed',
+    content: [{ type: 'text', text: JSON.stringify(data) }] } })
+  const prompt = { type: 'user', text: '离线研究' }
+  const sixReads = Array.from({ length: 6 }, (_, i) => assistant(call('research_paper', { observation_id: `O${i + 1}`, content: 'x'.repeat(2000) })))
+  transcripts.set(id, [prompt, ...sixReads])
+  const blockedNoRecall = await run('research_paper', { file: 'test.md' }, id)
+  assert.equal(blockedNoRecall.blocked, true)
+  assert.match(blockedNoRecall.error, /research_recall/)
+
+  const recalled = assistant(call('research_recall', { base_version: 0, state: null }))
+  transcripts.set(id, [prompt, ...sixReads, recalled])
+  const blockedNeedCommit = await run('research_paper', { file: 'test.md' }, id)
+  assert.equal(blockedNeedCommit.blocked, true)
+  assert.match(blockedNeedCommit.error, /commit_research_state/)
+
+  // Heavy context (>= 120k chars) with open source also blocks new paper read
+  transcripts.set(id, [{ type: 'user', text: 'a'.repeat(120000) }, recalled, sixReads[0]])
+  assert.equal((await run('research_paper', { file: 'test.md' }, id)).blocked, true)
+
+  // Unconfirmed commit blocks research_paper until standalone research_recall
+  transcripts.set(id, [prompt, recalled, assistant(call('commit_research_state', { committed: true, base_version: 1 }))])
+  const needConfirm = await run('research_paper', { file: 'test.md' }, id)
+  assert.equal(needConfirm.blocked, true)
+  assert.match(needConfirm.error, /v1/)
+
+  // No-commit user prompt blocks commit_research_state
+  transcripts.set(id, [{ type: 'user', text: '不提交' }, recalled])
+  const blockedNoCommit = await run('commit_research_state', { base_version: 0, patch: {} }, id)
+  assert.equal(blockedNoCommit.blocked, true)
+  assert.equal(blockedNoCommit.committed, false)
+
+  // 6 rejected commits exhaust budget
+  const errCall = assistant(call('commit_research_state', { committed: false, error: 'wrong quote' }))
+  transcripts.set(id, [prompt, recalled, ...Array(6).fill(errCall)])
+  const exhausted = await run('commit_research_state', { base_version: 0, patch: {} }, id)
+  assert.equal(exhausted.blocked, true)
+  assert.match(exhausted.error, /预算耗尽/)
 })
 
 test('only a completed compaction restores the same research session, without authorizing commits', async () => {

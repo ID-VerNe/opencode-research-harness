@@ -8,14 +8,15 @@ import re
 
 FIELDS = ('condition', 'metric', 'value', 'unit', 'n', 'numerator', 'denominator',
           'error', 'level', 'low', 'high', 'range_low', 'range_high',
+          'subject', 'context', 'setting',
           'analyte', 'matrix', 'method', 'concentration', 'control')
 SCHEMA = dict(type='object', additionalProperties=False,
-              description='可选：用于原文单行、双行连续正文或带表头的 Markdown 表格单元格。照录数值字符串、科学计数法和单位。无量纲指标（如 EF、R²）unit 填 dimensionless；比例计算标 calculated_percent；模型推断标 inferred。',
+              description='可选：用于原文单行、连续多行正文（最多4行）或带表头的 Markdown 表格单元格。照录数值字符串、科学计数法和单位。无量纲指标（如 EF、R²、AUC、F1、p 值）unit 填 dimensionless；比例计算标 calculated_percent；模型推断标 inferred。通用分层可用 subject/context/setting，实验化学亦可用 analyte/matrix/concentration。',
               required=['condition', 'metric', 'value', 'unit', 'origin'],
               properties={k: dict(type='string', minLength=1, maxLength=100) for k in FIELDS} | {
                   'table_header': dict(type='string', minLength=1, maxLength=300),
                   'origin': dict(enum=['reported', 'calculated_percent', 'inferred'], type='string'),
-                  'statistic': dict(enum=['mean', 'median'], type='string'),
+                  'statistic': dict(enum=['mean', 'median', 'IQR', 'p_value', 'HR', 'OR', 'RR', 'AUC', 'R2', 'r'], type='string'),
                   'error_type': dict(enum=['SD', 'SE', 'unknown'], type='string'),
                   'comparator': dict(enum=['<', '<=', '>', '>=', '~', '≈'], type='string'),
                   'replicate_type': dict(enum=['independent', 'technical', 'biological', 'unspecified'], type='string')})
@@ -29,6 +30,12 @@ SCI_NUM = (r'[+−-]?(?:(?:\d+(?:\.\d+)?|\.\d+)(?:\s*(?:[Ee][+−-]?\d{1,3}|(?:�
 LABELS = {'mean': r'\bmean\b|均值|平均值', 'median': r'\bmedian\b|中位数',
           'SD': r'\b(?:SD|standard deviation)\b|标准差',
           'SE': r'\b(?:SEM?|standard error(?: of the mean)?)\b|标准误(?:差)?'}
+EXTRA_STAT_LABELS = {
+    'IQR': r'\bIQR\b|四分位距', 'p_value': r'(?i)\bp(?:-?value)?\b|P\s*值',
+    'HR': r'\b(?:HR|hazard ratio)\b|风险比', 'OR': r'\b(?:OR|odds ratio)\b|比值比',
+    'RR': r'\b(?:RR|relative risk|risk ratio)\b|相对危险度',
+    'AUC': r'\b(?:AUC|AUROC)\b', 'R2': r'\bR(?:²|\^2|2)\b', 'r': r'\br\b|相关系数',
+}
 REPLICATE_LABELS = {
     'independent': r'\bindependent\b|独立重复|独立样本|独立实验',
     'biological': r'\bbiological\b|生物学重复',
@@ -38,11 +45,14 @@ COMPARATOR_PATTERNS = {
     '<': r'<', '<=': r'(?:<=|≤)', '>': r'>', '>=': r'(?:>=|≥)', '~': r'[~∼]', '≈': r'≈',
 }
 STRONG = re.compile(r'充分证明|必然导致|适用于所有|毫无例外|完全排除|证明了因果|已经证伪|已证伪|普遍适用|导致|\b(?:causes?|proves?|always)\b', re.I)
-UNIT_TOKENS = (r'%|％|a\.u\.|ppm|ppb|ppt|copies/[mµμu]?L|CFU/[mµμu]?L|cells/[mµμu]?L|particles/[mµμu]?L|'
-               r'[fpnuµμmkM]?M\b|[fpnuµμmkM]?(?:mol|g|L|m|s|Hz|W)(?:(?:/|\s+)[mµμu]?L(?:⁻¹|\^-1)?)?|'
-               r'cm(?:⁻¹|\^-1)|min\b|h\b|°C|℃')
+UNIT_TOKENS = (r'%|％|a\.u\.|ppm|ppb|ppt|mmHg|mg/dL|IU/[mµμu]?L|U/L|tok/s|FLOPs|[MGk]?bps|BLEU|'
+               r'copies/[mµμu]?L|CFU/[mµμu]?L|cells/[mµμu]?L|particles/[mµμu]?L|'
+               r'[kMG]?eV\b|[kMG]?Pa\b|[mµμu]?[VA]\b|Ω|dB\b|[fpnuµμmk]?s\b|[fpnuµμmk]?m\b|'
+               r'[fpnuµμmkM]?M\b|[fpnuµμmkM]?(?:mol|g|L|Hz|W)(?:(?:/|\s+)[mµμu]?L(?:⁻¹|\^-1)?)?|'
+               r'cm(?:⁻¹|\^-1)|min\b|h\b|K\b|°C|℃|days?\b|weeks?\b|months?\b|years?\b')
 QUANTITY = re.compile(rf'({NUM})\s*(%|％|[fpnuµμmkM]?(?:mol|g|L|M|m|s|Hz|W)(?:/[mµμu]?L)?)(?![a-zA-Z/])')
 DOI = re.compile(r'\b10\.\d{4,9}/[-._;()/:A-Z0-9]+', re.I)
+CITATION_NUM = re.compile(r'(?:\b(?:Fig\.?|Figure|Table|Eq\.?|Ref\.?)\s*\d+[A-Za-z]?\b|\[\d+(?:\s*[-–,]\s*\d+)*\]|\(\s*(?:19|20)\d{2}\s*\))', re.I)
 
 
 def labels(text):
@@ -120,19 +130,19 @@ def match_source_span(source, q):
                 anchor.search(' '.join(cell.split())) for line in lines for cell in re.split(r'\s{4,}', line)):
             raise ValueError('版面提取中数据跨越较宽空白，可能跨栏；请分列留证并核对原页。')
         return
-    # Allow continuous 2-line prose wrap in non-layout plain PDF or Markdown text,
-    # never across blank lines, pipe tables, wide-gap columns, or short labels.
+    # Allow continuous 2–4 line prose wrap in non-layout plain PDF or Markdown text,
+    # never across blank lines, pipe tables, wide-gap columns, or short label lines.
     if ' layout chars ' not in source['locator']:
-        for a, b in zip(lines, lines[1:]):
-            if not a.strip() or not b.strip():
-                continue
-            if '|' in a or '|' in b or re.search(r'[ \t]{4,}', a) or re.search(r'[ \t]{4,}', b):
-                continue
-            if len(re.sub(r'\s+', '', a)) < 25:
-                continue
-            if anchor.search(' '.join((a + ' ' + b).split())):
-                return
-    raise ValueError('统计绑定要求原文单行、连续双行正文或带表头的表格行；跨栏或跨页请拆证据并保留人工核对项。')
+        for width in (2, 3, 4):
+            for idx in range(len(lines) - width + 1):
+                window = lines[idx:idx + width]
+                if any(not ln.strip() or '|' in ln or re.search(r'[ \t]{4,}', ln) for ln in window):
+                    continue
+                if any(len(re.sub(r'\s+', '', ln)) < 25 for ln in window[:-1]):
+                    continue
+                if anchor.search(' '.join(' '.join(window).split())):
+                    return
+    raise ValueError('统计绑定要求原文单行、连续正文（最多4行）或带表头的表格行；跨栏或跨页请拆证据并保留人工核对项。')
 
 
 def unit_pattern(unit):
@@ -194,13 +204,14 @@ def validate(row, source):
         if not re.search(REPLICATE_LABELS[m['replicate_type']], full_text, re.I):
             raise ValueError(f'replicate_type={m["replicate_type"]} 须在原文中有明确重复类型标注，未写明请填 unspecified。')
 
+    context_fields = ('condition', 'subject', 'context', 'setting', 'analyte', 'matrix', 'method', 'concentration', 'control')
     if table_mode:
         # Verify condition and optional context fields appear in the same table row.
-        for k in ('condition', 'analyte', 'matrix', 'method', 'concentration', 'control'):
+        for k in context_fields:
             if k in m and not re.search(literal(m[k]), context_text):
                 raise ValueError(f'{k} 必须在该表格行中出现。')
         # Consume any context fields that happen to sit inside the target cell.
-        for k in ('condition', 'analyte', 'matrix', 'method', 'concentration', 'control'):
+        for k in context_fields:
             if k in m:
                 q = re.sub(literal(m[k]), ' ', q, count=1)
         explicit = labels(target_cell) | labels(header_cell)
@@ -208,14 +219,14 @@ def validate(row, source):
         explicit = labels(q)
         for k in ('condition', 'metric'):
             q, count = re.subn(literal(m[k]), ' ', q)
-            if count != 1:
-                raise ValueError(f'{k} 必须在该条原文中单独出现一次。')
-        for k in ('analyte', 'matrix', 'method', 'concentration', 'control'):
+            if count < 1:
+                raise ValueError(f'{k} 必须在该条原文中出现。')
+        for k in context_fields[1:]:
             if k in m:
                 if re.search(r'±|\bn\s*=', m[k], re.I):
                     raise ValueError(f'{k} 不应包含误差或样本量。')
                 if re.search(literal(m[k]), context_text):
-                    q = re.sub(literal(m[k]), ' ', q, count=1)
+                    q = re.sub(literal(m[k]), ' ', q)
                 else:
                     raise ValueError(f'{k} 必须在该条原文中出现。')
 
@@ -226,7 +237,10 @@ def validate(row, source):
         unit_pattern(m['unit'])
         return
 
-    expected = {m[k] for k in ('statistic', 'error_type') if k in m} - {'unknown'}
+    stat = m.get('statistic')
+    if stat in EXTRA_STAT_LABELS and not re.search(EXTRA_STAT_LABELS[stat], full_text):
+        raise ValueError(f'statistic={stat} 须在原文中有显式统计量标注。')
+    expected = {m[k] for k in ('statistic', 'error_type') if k in m and m[k] in LABELS} - {'unknown'}
     if explicit != expected or (not table_mode and labels(q) != expected):
         raise ValueError('均值、中位数、SD、SE 必须与原文显式标签一致，不能从 ± 猜测。')
 
@@ -306,8 +320,9 @@ def validate(row, source):
             if count != 1:
                 raise ValueError('原文数值、精度、不等号、± 误差或单位不一致。')
 
-    # Strip DOI strings (e.g. 10.1021/acsnano.1234) before checking for stray unbound digits.
-    q_residual = DOI.sub(' ', q)
+    # Strip DOI strings and non-measurement citation markers (Fig. 2, Table 1, [12], (2025))
+    # before checking for stray unbound digits.
+    q_residual = CITATION_NUM.sub(' ', DOI.sub(' ', q))
     if re.search(r'\d|±|[<>≤≥]|\b(?:group|control|treated)\b|对照组|实验组', q_residual, re.I):
         raise ValueError('还有未绑定数字、范围、不等号或误差，请缩小到单个数据记录或转人工核对。')
 
@@ -328,6 +343,7 @@ def compare(state):
     references = defaultdict(list)
     measures = defaultdict(list)
     analyte_matrices = defaultdict(lambda: defaultdict(list))
+    target_strata = defaultdict(lambda: defaultdict(list))
     analyte_units = defaultdict(lambda: defaultdict(list))
     by_origin = {'reported': 0, 'calculated_percent': 0, 'inferred': 0}
     review_citations = []
@@ -355,20 +371,24 @@ def compare(state):
             row = dict(evidence_id=e['id'], document=doc, locator=e['locator'], origin=origin,
                        condition=m['condition'], metric=m['metric'], value=m['value'], unit=m['unit'],
                        opposing=e['id'] in opposing)
-            for opt in ('analyte', 'matrix', 'method', 'concentration', 'comparator',
-                        'range_low', 'range_high', 'error', 'error_type', 'n', 'replicate_type'):
+            for opt in ('subject', 'context', 'setting', 'analyte', 'matrix', 'method', 'concentration',
+                        'comparator', 'range_low', 'range_high', 'statistic', 'error', 'error_type', 'n', 'replicate_type'):
                 if opt in m:
                     row[opt] = m[opt]
             if role:
                 row['study_role'] = role
             matrix_rows.append(row)
             if origin != 'inferred':
-                key = (m['metric'], m.get('analyte', ''), m.get('matrix', ''), m['condition'])
+                target = m.get('analyte') or m.get('subject') or ''
+                stratum = m.get('matrix') or m.get('context') or ''
+                key = (m['metric'], target, stratum, m['condition'])
                 measures[key].append(e)
                 if m.get('analyte') and m.get('matrix'):
                     analyte_matrices[(m['metric'], m['analyte'])][m['matrix']].append(e['id'])
-                if m.get('analyte'):
-                    analyte_units[(m['metric'], m['analyte'], m.get('matrix', ''))][m['unit']].append(e['id'])
+                if target and stratum:
+                    target_strata[(m['metric'], target)][stratum].append(e['id'])
+                if target:
+                    analyte_units[(m['metric'], target, stratum)][m['unit']].append(e['id'])
     conflicts = []
     companion_conflicts = []
     for entries in measures.values():
@@ -382,6 +402,8 @@ def compare(state):
                 companion_conflicts.append(ids)
     non_comparable = [dict(metric=metric, analyte=analyte, by_matrix=dict(mats))
                       for (metric, analyte), mats in analyte_matrices.items() if len(mats) > 1]
+    non_comparable_strata = [dict(metric=metric, target=target, by_context=dict(ctx))
+                             for (metric, target), ctx in target_strata.items() if len(ctx) > 1]
     unit_mismatches = [dict(metric=metric, analyte=analyte, matrix=mat, by_unit=dict(units))
                        for (metric, analyte, mat), units in analyte_units.items() if len(units) > 1]
     return dict(shared_source_groups=[g for g in groups.values() if len(g) > 1],
@@ -389,6 +411,7 @@ def compare(state):
                 possible_disagreements=conflicts,
                 companion_disagreements=companion_conflicts,
                 non_comparable_matrices=non_comparable,
+                non_comparable_strata=non_comparable_strata,
                 unit_mismatches=unit_mismatches,
                 review_citations=review_citations,
                 duplicate_reports=duplicate_reports,
@@ -396,4 +419,4 @@ def compare(state):
                 matrix=matrix_rows[:40],
                 bound=by_origin['reported'] + by_origin['calculated_percent'],
                 bound_by_origin=by_origin,
-                scope='同路径、配套目录或相同 DOI 仅提示可能同源；同名指标和条件的字段差异需回查，不同基质或不同量纲单位不可直接比较，综述转引不计入独立原始研究。')
+                scope='同路径、配套目录或相同 DOI 仅提示可能同源；同名指标和条件的字段差异需回查，不同基质/数据集/实验条件或不同量纲单位不可直接比较，综述转引不计入独立原始研究。')

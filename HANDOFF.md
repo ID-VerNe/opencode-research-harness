@@ -21,7 +21,7 @@
 - `--dsers-synth`（684.7s，29/29 路由匹配，`context_ms=4.97ms`）：4/4 数值引文全部完成结构化绑定（含 Markdown `table_header`、科学计数法、无量纲 `EF`），但出现 9 次提交拒绝与末轮 `uncommitted`。
 - `--two-papers`（366.5s + 320.6s，24/24 路由匹配，`context_ms=2.69/4.95ms`）：v1 `matched`、v2/v3 保留全部旧证据且 `unbound_no_reason=0`（全部规范记录未绑定原因）；暴露真实双栏 PDF 摘要跨 ≥3 行折行与同句多上下文数字导致 `bound=0`。
 - `--deep`（66.7s + 172.1s，7/7 主请求 + 7/7 `generate` 路由匹配，`context_ms=2.40/3.31ms`）：严格通过，真实触发 3 轮审查与 C1 引文拒绝留痕（`reject_reason`）、`last_checked_id=C2`、`unchecked_candidates=['C3']`、1 次选择选出 `C3`（`verification_passed=False`）。
-- 实测期间定位到 `ichnia.js` 动态改写前缀导致 KV Cache 跌至 0%（Issue #1）。详见 [验证记录](ResearchLab/VALIDATION.md) 与 GitHub Issues（#1–#5）。
+- 实测期间定位到 `ichnia.js` 动态改写前缀导致 KV Cache 跌至 0%（Issue #1）。随后已完成 Issue #1（前缀静态化与执行期门控）、#3（`research-*` Skill 隔离与 `sanitizeSystem` 净化）、#5（3–4 行正文折行、引用数字剥离与拒绝分类扩充）与 #2（`subject`/`context`/`setting` 跨学科通用化）的代码修复，离线检查全部通过（插件语法、Python 28/28、Node 5/5、`benchmark_local.py`），待本机重跑真实 Qwen 验证缓存命中率与真实双栏 PDF 绑定率。详见 [验证记录](ResearchLab/VALIDATION.md) 与 GitHub Issues（#1–#5）。
 
 ### 本轮续研开发（2026-12-30 P0–P4）
 

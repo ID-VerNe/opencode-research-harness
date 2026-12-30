@@ -273,6 +273,8 @@ def citation_check(db, state, text):
         review.insert(0, '同指标、同条件的结构化记录存在差异；保留双方数据并回查原页。')
     if comparison['non_comparable_matrices']:
         review.append('同分析物在不同样品基质下有记录，直接排名或合并前需分层比较。')
+    elif comparison.get('non_comparable_strata'):
+        review.append('同对象与指标在不同实验条件/数据集/队列下有记录，直接排名或合并前需分层比较。')
     if comparison['unit_mismatches']:
         review.append('同分析物与指标存在不同单位（如摩尔浓度与质量浓度），换算前不可直接比较数值大小。')
     cited_reviews = [eid for eid in comparison['review_citations'] if eid in ids]

@@ -776,6 +776,45 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(second['duplicate_of'], first['observation_id'])
         self.assertIn('duplicate_hint', second)
 
+    def test_four_line_prose_wrap_and_cross_discipline_strata(self):
+        # Issue #5: 3-4 line wrapped two-column abstract prose with Fig./year citation numbers & setting
+        abstract = (
+            'In this clinical cohort study (2025), the\n'
+            'proposed biomarker panel achieved an AUC of\n'
+            '0.91 for early lung cancer detection across\n'
+            'external hospital cohort (Fig. 2, n=320).\n'
+        )
+        (bridge.PAPERS / 'clinical.md').write_text(abstract, encoding='utf8')
+        src1 = self.call('paper', dict(file='clinical.md'))
+        quote1 = ' '.join(abstract.split())
+        ev1 = dict(id='E1', observation_id=src1['observation_id'], kind='observed', url='', locator=src1['locator'],
+                   claim='外部医院队列 AUC', study_role='primary_study', quote=quote1,
+                   measurement=dict(origin='reported', condition='proposed biomarker panel',
+                                    subject='early lung cancer', context='external hospital cohort',
+                                    metric='AUC', statistic='AUC', value='0.91', unit='dimensionless', n='320'))
+        # Issue #2: Cross-discipline ML/CS benchmark on different context (dataset) -> non_comparable_strata
+        ml_text = 'ResNet-50 achieved AUC 0.84 for early lung cancer on public screening dataset (n=500) [12]'
+        (bridge.PAPERS / 'ml.md').write_text(ml_text, encoding='utf8')
+        src2 = self.call('paper', dict(file='ml.md'))
+        ev2 = dict(id='E2', observation_id=src2['observation_id'], kind='observed', url='', locator=src2['locator'],
+                   claim='公开筛查数据集 AUC', study_role='primary_study', quote=ml_text,
+                   measurement=dict(origin='reported', condition='ResNet-50',
+                                    subject='early lung cancer', context='public screening dataset',
+                                    metric='AUC', statistic='AUC', value='0.84', unit='dimensionless', n='500'))
+        req = dict(id='R1', condition='跨队列 AUC 一致性', status='unresolved', evidence=['E1', 'E2'])
+        self.call('commit', dict(base_version=0, patch=dict(requirements=dict(add=[req]), evidence=dict(add=[ev1, ev2]))))
+        # Physics unit eV must not be stripped as dimensionless
+        with self.assertRaises(ValueError):
+            self.call('commit', dict(base_version=1, patch=dict(evidence=dict(add=[
+                self.sample('GaN bandgap 3.4 eV', dict(
+                    origin='reported', condition='GaN', metric='bandgap', value='3.4', unit='dimensionless'))['patch']['evidence']['add'][0] | dict(id='E3')]))))
+        audit = self.call('audit', dict(version=1, text='[E1][E2]'))
+        self.assertEqual(audit['comparison']['bound'], 2)
+        self.assertEqual(len(audit['comparison']['non_comparable_strata']), 1)
+        self.assertEqual(set(audit['comparison']['non_comparable_strata'][0]['by_context']),
+                         {'external hospital cohort', 'public screening dataset'})
+        self.assertIn('不同实验条件/数据集/队列', str(audit['review_flags']))
+
 
 if __name__ == '__main__':
     unittest.main()

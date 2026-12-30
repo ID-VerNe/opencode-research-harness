@@ -16,6 +16,12 @@
   2. **`--two-papers`（两轮完成，366.5 秒 + 320.6 秒）**：24/24 主请求与 24/24 助手记录全部匹配指定路由；`context_ms=2.69 ms`（15 条）与 `4.95 ms`（32 条）。第 1 轮 v1 `matched`（2 处引文、0 `issues`、0 `flags`），2 条数字证据未绑定但均正确填写 `unbound_reason`（`unbound_no_reason=0`）；拒绝轨迹明确暴露真实 PDF 首页绑定瓶颈：`['统计','单行']`（双栏摘要常跨 3 行以上，当前仅放行 2 行）、`['metric']`、`['数值']`（摘要同句常含其他上下文数字）。第 2 轮重启后从 v1 续至 v3，原证据 2/2 保留，新增配套 MD 证据至 3 条（`unbound_no_reason=0`）、1 条冲突、7 项待查；末轮 `last idle` 有 1 项 `issues`（非错页、非引文不匹配）。
   3. **`--deep`（严格验收通过，66.7 秒 + 172.1 秒）**：7/7 主请求、7/7 `generate` 辅助请求与 7/7 助手记录全部匹配指定路由；`context_ms=2.40 ms` / `3.31 ms`。研究轮 0 拒绝产生 v1（1/1 绑定、0 `issues`）。深度复查轮报告 `reviewed`、v1、7 次调用、`verdict=uncertain`、`last_checked_id=C2`、`unchecked_candidates=['C3']`、`candidates=['C0','C2','C3']`、`selection_attempts=1`、`resumed_from_round=0`、选 `C3`、`fallback=False`、`verification_passed=False`；第 1 轮 C1 因缺少右引号后 `[E编号]` 被程序拒绝并输出具体 `reject_reason`，未进入候选池。
   4. **路由观测补充**：本机实测期间发现 `ichnia.js` 动态增删 `event.tools`、改写 `event.system` 及原地折叠历史消息会导致 KV Cache 从 99.9% 跌至 0.00% / 66.17%（首字耗时由 0.68 秒飙升至 26 秒 / 11 秒），已建 GitHub Issue #1 跟踪。默认 256k 窗口自然长会话压缩与 4–6 篇多论文综合研究尚未实测。
+- **Issue #1 / #3 / #5 / #2 离线修复与回归（已实现，离线/模拟测试通过，待本机真实 Qwen 复测）**：
+  - Issue #1（KV Cache 保活）：`ichnia.js` 取消轮内动态增删 `event.tools`、动态 `event.system.push` 与原地折叠历史 `event.messages`；检查点与预算门控移至工具 `execute` 拦截返回，保持前缀字节级静态不变。
+  - Issue #3（Skill 与全局 System Prompt 隔离）：`research.md` 新增 `skill: "*" -> deny` 与 `skill: "research-*" -> allow`；`ichnia.js` 的 `sanitizeSystem` 确定性剥离 `system.txt` 编程引导、`<mcp_instructions>` 及非 `ResearchLab/` 的 `Instructions from:` 指令块。
+  - Issue #5（双栏 PDF 摘要绑定与诊断）：`measurements.py` 非 `layout` 正文折行放宽至连续 2–4 行，支持 `metric`/`condition` 多次出现，余数校验前剥离 `Fig.`/`Table`/`[12]`/`(2025)` 等非测量引用数字；`validate_local.py` 扩充拒绝原因分类标签。
+  - Issue #2（跨学科通用化）：`measurements.py` 新增通用 `subject`/`context`/`setting` 分层字段、`non_comparable_strata`、扩展 `statistic` 枚举（`IQR`/`p_value`/`HR`/`OR`/`RR`/`AUC`/`R2`/`r`）与物理/工程/生医/计算 `UNIT_TOKENS`；`research.md` 改为跨学科通用表述。
+  - 回归结果：插件语法通过，Python **28/28** 通过，Node **5/5** 通过，`benchmark_local.py` 中位数 `commit` 23.72 ms、`resume` 3.70 ms、`latest` 4.63 ms、`evidence` 4.16 ms、`query` 4.21 ms、`unlinked` 3.25 ms。
 
 ## 上一轮续研开发与验收
 
