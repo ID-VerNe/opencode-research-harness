@@ -767,12 +767,19 @@ def ranking_basis(files, req):
                and e.get('study_role') not in ('duplicate_report', 'review_citation')
                and e.get('measurement', {}).get('origin') == 'reported']
     differences = bridge.measurements.condition_differences(reports)
+    contrasts = bridge.measurements.ranking_contrasts(reports, differences)
     print('ranking basis', dict(linked=len(req['evidence']), pdf_reports=len(reports),
-          explicit_differences=list(differences), unit_conversion_pending='unit' in differences))
-    if req['status'] == 'contradicted' and not differences.keys() - {'unit'}:
+          explicit_differences=list(differences), contrasting_fields=sorted(contrasts),
+          unit_conversion_pending='unit' in differences or 'concentration' in differences.keys() - contrasts))
+    if req['status'] == 'contradicted' and not contrasts:
         raise AcceptanceError('no explicit cross-paper difference recorded for the rejected comparability condition')
-    if req['status'] == 'supported' and (len(reports) < 2 or differences or any(
+    expected = sum(path.endswith('.pdf') and e.get('study_role') not in ('duplicate_report', 'review_citation')
+                   for path, e in files.items())
+    concentrations = sum(bool(bridge.measurements.recorded_value(m, 'concentration')) for m in reports)
+    if req['status'] == 'supported' and (len(reports) < 2 or len(reports) != expected or differences
+            or concentrations not in (0, len(reports)) or any(
             not re.search(r'\bLOD\b|detection limit|limit of detection|检[测出]限', m['metric'], re.I) or
+            not bridge.measurements.recorded_value(m, 'limit_definition') or
             set(bridge.measurements.missing_comparison_fields(m)).intersection(bridge.measurements.COMPARISON_AXES)
             for m in reports)):
         raise AcceptanceError('insufficient recorded conditions for a direct ranking')

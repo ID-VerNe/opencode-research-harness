@@ -1,6 +1,8 @@
 """Offline bridge timings on synthetic data only. Run with the project's test dependencies."""
 
 import json
+import hashlib
+import math
 import os
 from pathlib import Path
 import shutil
@@ -82,6 +84,49 @@ def duplicates():
             db.close()
 
 
+def comparison():
+    """Sixty synthetic reports. Exercise the actual reader, revalidation, pagination and full recovery."""
+    with TemporaryDirectory(prefix='research-comparison-') as tmp, patch.object(bridge, 'ROOT', Path(tmp).resolve()), \
+            patch.object(bridge, 'PAPERS', Path(tmp).resolve() / 'papers'):
+        bridge.PAPERS.mkdir()
+        records = []
+        for i in range(1, 61):
+            name = f'study{i}.md'
+            matrix = 'serum' if i % 2 else 'plasma'
+            text = f'The dSERS assay for RNA-X in {matrix} at 5 nM achieved an LOD of {i}.0 fM (S/N = 3).'
+            (bridge.PAPERS / name).write_text(text, encoding='utf8')
+            src = request('paper', dict(file=name))
+            records.append(dict(id=f'E{i}', kind='observed', url='', study_role='primary_study', locator=src['locator'],
+                                observation_id=src['observation_id'], claim='虚构检测限记录', **src['field_hints'][0]))
+        req = dict(id='R1', condition='是否均为血清样本', status='contradicted', evidence=[e['id'] for e in records[1::2]])
+        request('commit', dict(base_version=0, patch=dict(requirements=dict(add=[req]), evidence=dict(add=records))))
+        head = request('recall', {})
+        offset = 0
+        rows, sizes = [], []
+        while offset is not None:
+            page = request('recall', dict(version=1, comparison_offset=offset))
+            rows.extend(page['comparison_rows'])
+            sizes.append(len(json.dumps(page, ensure_ascii=False).encode('utf8')))
+            offset = page['next_comparison_offset']
+        if ([r['evidence_id'] for r in rows] != [e['id'] for e in records] or page['matrix_total'] != 60
+                or [r['evidence_id'] for r in rows if r['opposing']] != req['evidence'] or page['needs_recheck_total']
+                or page['reported_field_counts']['limit_definition'] != 60):
+            raise RuntimeError('incomplete comparison fixture')
+        print('comparison', dict(records=len(rows), pages=len(sizes), page_max_bytes=max(sizes), chars=head['state_chars']))
+        measure('matrix_page', 'recall', lambda i: dict(version=1, comparison_offset=i%6*10))
+        for width in (6000, 10000, 16000):
+            n = math.ceil(head['state_chars']/width)
+            times = []
+            for _ in range(5):
+                start = perf_counter()
+                raw = ''.join(request('recall', dict(version=1, part=i, part_size=width))['state_json'] for i in range(1, n+1))
+                if hashlib.sha256(raw.encode('utf8')).hexdigest() != head['state_sha256']:
+                    raise RuntimeError('snapshot reassembly failed')
+                times.append((perf_counter()-start)*1000)
+            print('reassemble', dict(width=width, parts=n, calls_with_commit_and_confirmation=2*n+3,
+                                     median_ms=round(median(times),2)))
+
+
 def main():
     with TemporaryDirectory(prefix='research-bench-') as tmp, patch.object(bridge, 'ROOT', Path(tmp).resolve()):
         request('resume', {})
@@ -114,5 +159,7 @@ if __name__ == '__main__':
         startup()
     elif sys.argv[1:] == ['--duplicates']:
         duplicates()
+    elif sys.argv[1:] == ['--comparison']:
+        comparison()
     else:
         main()

@@ -1198,7 +1198,8 @@ class ResearchTests(unittest.TestCase):
                 validate_local.ranking_basis(files, req | dict(evidence=['E1', 'E3', 'E4']))
 
     def test_ranking_separates_unit_labels_from_experimental_conditions(self):
-        m = dict(origin='reported', unit='nM', analyte='RNA-X', matrix='serum', method='Raman', metric='LOD')
+        m = dict(origin='reported', unit='nM', analyte='RNA-X', matrix='serum', method='Raman', metric='LOD',
+                 limit_definition='S/N = 3')
         def entry(i, **fields):
             return dict(id=f'E{i}', study_role='primary_study', measurement=m | fields)
         req = dict(status='contradicted', evidence=['E1', 'E2'])
@@ -1210,9 +1211,28 @@ class ResearchTests(unittest.TestCase):
                     validate_local.ranking_basis(files, req | dict(status=status))
             validate_local.ranking_basis(files | {'B.pdf': entry(2, unit='fM', matrix='PBS')}, req)
             validate_local.ranking_basis(files | {'B.pdf': entry(2)}, req | dict(status='supported'))
-            for row in (entry(2, metric='EF'), entry(2, analyte='unknown'), entry(2, method='未说明')):
+            for row in (entry(2, metric='EF'), entry(2, analyte='unknown'), entry(2, method='未说明'),
+                        entry(2, limit_definition='unknown'), entry(2, concentration='5 nM')):
                 with self.assertRaises(validate_local.AcceptanceError):
                     validate_local.ranking_basis(files | {'B.pdf': row}, req | dict(status='supported'))
+
+    def test_ranking_never_rejects_on_concentration_spelling_alone(self):
+        m = dict(origin='reported', unit='fM', analyte='RNA-X', matrix='serum', method='Raman', metric='LOD',
+                 concentration='1 nM', limit_definition='S/N = 3')
+        def files(**fields):
+            return {'A.pdf': dict(id='E1', study_role='primary_study', measurement=m),
+                    'B.pdf': dict(id='E2', study_role='primary_study', measurement=m | fields)}
+        req = dict(evidence=['E1', 'E2'], status='contradicted')
+        with patch('builtins.print'):
+            for change in (dict(concentration='1000 pM'), dict(concentration='1.00 nM'), dict(concentration='1 ng/mL'),
+                           dict(concentration='1 µM'), dict(limit_definition='SNR=3.0'), dict(limit_definition='未知')):
+                with self.subTest(change=change), self.assertRaisesRegex(validate_local.AcceptanceError, 'explicit'):
+                    validate_local.ranking_basis(files(**change), req)
+            validate_local.ranking_basis(files(concentration='2 nM'), req)
+            validate_local.ranking_basis(files(limit_definition='S/N = 10'), req)
+            with self.assertRaises(validate_local.AcceptanceError):
+                validate_local.ranking_basis(files() | {'C.pdf': dict(id='E3', study_role='primary_study')},
+                                             req | dict(status='supported', evidence=['E1','E2','E3']))
 
     def test_condition_differences_require_two_linked_documents(self):
         m = dict(origin='reported', metric='LOD', condition='serum', unit='fM', value='1', matrix='serum')
@@ -1256,7 +1276,8 @@ class ResearchTests(unittest.TestCase):
             evidence=dict(update=[update(0, method='Raman', analyte='RNA-X', matrix='serum'),
                                   update(1, subject='RNA-X', context='buffer')]))))
         audit = self.call('audit', dict(version=2, text='基质不同 [E1][E2]'))
-        self.assertEqual(audit['comparison']['reported_gaps'], {'method': ['E2']})
+        self.assertEqual(audit['comparison']['reported_gaps'], {'method': ['E2'], 'concentration': ['E1','E2'],
+                                                               'limit_definition': ['E1','E2']})
         self.assertEqual(audit['comparison']['opposing_primary_documents'], 2)
         self.assertIn('method: E2', str(audit['review_flags']))
         self.assertEqual(self.call('recall', dict(version=1))['state'], old['state'])
@@ -1307,6 +1328,52 @@ class ResearchTests(unittest.TestCase):
         self.assertEqual(view['opposing_groups'], [['E1'], ['E42']])
         self.assertEqual(view['opposing_primary_documents'], 0)
         self.assertIn(['E41', 'E42', 'E43'], view['shared_source_groups'])
+
+    def test_fixed_version_comparison_pages_keep_exclusions_and_late_counterevidence(self):
+        records = []
+        for i in range(1, 44):
+            path = f'paper{i}.txt'
+            line = 'Not measured' if i == 42 else f'RNA-X LOD {i} fM (S/N = 3)'
+            (bridge.PAPERS / path).write_text(line, encoding='utf8')
+            src = self.call('paper', dict(file=path))
+            row = dict(id=f'E{i}', observation_id=src['observation_id'], claim='虚构观测', quote=line, url='',
+                       kind='observed', locator=src['locator'], study_role='primary_study')
+            if i != 42:
+                row['measurement'] = dict(metric='LOD', origin='reported', condition='RNA-X', analyte='RNA-X',
+                                          value=str(i), unit='fM', limit_definition='S/N = 3')
+            records.append(row)
+        req = dict(id='R1', condition='均不超过阈值', status='contradicted', evidence=['E43'])
+        self.call('commit', dict(base_version=0, patch=dict(requirements=dict(add=[req]), evidence=dict(add=records))))
+        latest = self.call('recall', {})
+        args = dict(version=1, comparison_offset=0)
+        self.assertEqual(latest['comparison_start'], args)
+        self.call('commit', dict(base_version=1, patch=dict(next_checks=dict(add=['复测']))))
+        found = []
+        for i in range(0, 43, 10):
+            page = self.call('recall', args)
+            self.assertEqual((page['snapshot_version'], page['current_version'], page['comparison_offset']), (1, 2, i))
+            self.assertFalse({'base_version', 'state', 'state_json'}.intersection(page))
+            self.assertEqual((page['evidence_total'], page['matrix_total'], page['opposing_primary_documents']), (43,42,1))
+            self.assertEqual(page['reported_field_counts']['limit_definition'], 42)
+            found.extend(page['comparison_rows'])
+            args['comparison_offset'] = page['next_comparison_offset']
+        self.assertIsNone(args['comparison_offset'])
+        self.assertEqual([e['evidence_id'] for e in found], [e['id'] for e in records])
+        self.assertEqual(found[41]['binding'], 'unbound')
+        self.assertEqual([e['observation_id'] for e in found if e['opposing']], ['O43'])
+        self.assertEqual(found[-1]['value'], '43')
+        self.assertIn('method', found[-1]['not_recorded'])
+        for bad in (dict(comparison_offset=0), dict(version=1, comparison_offset=-1), dict(version=2, comparison_offset=True),
+                    dict(version=1, comparison_offset=43), dict(version=1, comparison_offset=0, part=1),
+                    dict(version=1, comparison_offset=0, query='abc')):
+            with self.assertRaises(ValueError):
+                self.call('recall', bad)
+        with patch.object(bridge.measurements, 'validate', side_effect=ValueError('旧绑定')):
+            page = self.call('recall', dict(version=1, comparison_offset=40))
+            self.assertEqual((page['needs_recheck_total'],page['matrix_total']), (42,0))
+            self.assertEqual(page['comparison_rows'][-1]['binding'], 'needs_recheck')
+            self.assertNotIn('value', page['comparison_rows'][-1])
+        self.assertEqual(self.call('recall', {})['base_version'], 2)
 
     def test_revision_pointers_after_compaction_and_shared_long_prefixes(self):
         questions = ['原问题', 'a'*1600+'甲', 'a'*1600+'乙', '原问题']
@@ -1627,6 +1694,79 @@ class ResearchTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(bridge.measurements.field_hints(src | dict(content=bad)), [])
         self.assertEqual(bridge.measurements.field_hints(src | dict(content=line, locator='a.pdf p.1 chars 1-60')), [])
+
+    def test_limit_definition_binds_only_explicit_local_criterion(self):
+        line = 'The dSERS assay for RNA-X in 10% human serum at 5 nM achieved an LOD of 2.0 fM (S/N = 3).'
+        (bridge.PAPERS / 'a.txt').write_text(line, encoding='utf8')
+        src = self.call('paper', dict(file='a.txt'))
+        hint, = src['field_hints']
+        m = dict(origin='reported', metric='LOD', condition='RNA-X', method='dSERS', analyte='RNA-X',
+                 matrix='10% human serum', concentration='5 nM', limit_definition='S/N = 3', value='2.0', unit='fM')
+        self.assertEqual(hint['measurement'], m)
+        row = dict(kind='observed', **hint)
+        for change in (dict(limit_definition='S/N = 30'), dict(limit_definition='3'), dict(metric='dSERS'),
+                       dict(concentration='2.0 fM'), dict(statistic='mean'), dict(value='5', unit='nM', concentration='2.0 fM')):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                bridge.measurements.validate(row | dict(measurement=m | change), src)
+        for bad in (line.replace('S/N = 3', 'S/N = 3.5'), line.replace('S/N = 3', 'S/N = 3, 5 pM'),
+                    line.replace('S/N = 3', 'n=3'), line.replace('5 nM', '5 nM and 8 nM')):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                bridge.measurements.validate(row | dict(quote=bad), src | dict(content=bad))
+        for bad in (line.replace('in 10%', 'in    10%'), line.replace('RNA-X', 'RNA-X or Y'),
+                    line.replace('in 10%', 'in another group and 10%'), line.replace('2.0', '<2.0')):
+            self.assertEqual(bridge.measurements.field_hints(src | dict(content=bad)), [])
+        self.assertEqual(bridge.measurements.field_hints(src | dict(locator='x.pdf p.1 chars 1-98',
+                                                                    layout_text=line.replace('in 10%', 'in    10%'))), [])
+        study = dict(id='E1', observation_id=src['observation_id'], claim='虚构实验的检测限', url='', locator=src['locator'], **row)
+        req = dict(id='R1', condition='可比性', status='unresolved', evidence=['E1'])
+        self.call('commit', dict(base_version=0, patch=dict(evidence=dict(add=[study]), requirements=dict(add=[req]))))
+        view = self.call('recall', {})['comparison']
+        self.assertEqual(view['matrix'][0]['limit_definition'], 'S/N = 3')
+        self.assertEqual(view['reported_field_counts']['limit_definition'], 1)
+        self.assertEqual(view['reported_field_counts']['statistic'], 0)
+        self.assertEqual(view['needs_recheck'], [])
+
+    def test_limit_and_experimental_concentration_cannot_swap_without_criterion(self):
+        line = 'The dSERS assay for RNA-X in 10% human serum at 5 nM achieved an LOD of 2.0 fM.'
+        src = dict(kind='paper', content=line, locator='a.txt chars 1-82')
+        hint, = bridge.measurements.field_hints(src)
+        m = hint['measurement']
+        self.assertEqual((m['value'], m['unit'], m['concentration']), ('2.0', 'fM', '5 nM'))
+        for text, change in [(line, dict(value='5', unit='nM', concentration='2.0 fM')),
+                             (line.replace('at 5', 'with 5'), {}), (line.replace('5 nM', '5 nM/s'), {}),
+                             (line.replace(' at 5 nM', ''), dict(concentration='10%'))]:
+            with self.subTest(text=text), self.assertRaisesRegex(ValueError, 'concentration'):
+                bridge.measurements.validate(dict(kind='observed', quote=text, measurement=m | change),
+                                             src | dict(content=text))
+
+    def test_limit_hints_markdown_and_explicit_replicates(self):
+        text = ('| Analyte | Matrix | Method | Concentration | Criterion | LOD (fM) | n |\n'
+                '| --- | --- | --- | --- | --- | --- | --- |\n'
+                '| RNA-X | plasma | dSERS | 5 nM | 3σ/slope | 0.80 | 5 |\n'
+                '| RNA-Y | serum | SERS | 2 nM | S/N=3 | 1.20 | 6 |\n'
+                'The dSERS assay for miRNA-21 in 10% human serum achieved an LOD of 1.2 × 10⁻¹³ M (n=5, independent replicates).')
+        (bridge.PAPERS / 'a.md').write_text(text, encoding='utf8')
+        src = self.call('paper', dict(file='a.md'))
+        hints = src['field_hints']
+        self.assertEqual(len(hints), 3)
+        m = hints[0]['measurement']
+        for key, value in dict(analyte='RNA-X', matrix='plasma', method='dSERS', concentration='5 nM',
+                               limit_definition='3σ/slope', n='5').items():
+            self.assertEqual(m[key], value)
+        self.assertEqual(hints[2]['measurement']['replicate_type'], 'independent')
+        self.assertEqual(hints[2]['measurement']['n'], '5')
+        self.assertNotIn('limit_definition', hints[2]['measurement'])
+        for field in ('limit_definition', 'concentration', 'method', 'n'):
+            wrong = m | {field: hints[1]['measurement'][field]}
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                bridge.measurements.validate(dict(kind='observed', quote=hints[0]['quote'], measurement=wrong), src)
+        localized = bridge.measurements.field_hints(src | dict(content=text.replace('Criterion', '检测限判据')))
+        self.assertEqual(localized[0]['measurement']['limit_definition'], '3σ/slope')
+        for name in ('Other', 'Sample', 'Method', '定量限判据'):
+            header = m['table_header'].replace('Criterion', name)
+            with self.assertRaises(ValueError):
+                bridge.measurements.validate(dict(kind='observed', quote=hints[0]['quote'], measurement=m | dict(table_header=header)),
+                                             src | dict(content=text.replace('Criterion', name)))
 
     def test_superscript_requires_unique_raised_pdf_glyphs_and_original_quote(self):
         writer = PdfWriter()

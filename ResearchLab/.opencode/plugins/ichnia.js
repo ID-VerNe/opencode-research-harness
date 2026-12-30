@@ -847,6 +847,7 @@ export default {
           length: { type: 'integer', minimum: 1, maximum: 6000 },
           unlinked_after: { type: 'integer', minimum: 0, description: '从 0 开始分页找未曾入证的来源，后续传 next_after。' },
           version: { type: 'integer', minimum: 1 },
+          comparison_offset: { type: 'integer', minimum: 0, description: '仅配固定 version，按证据顺序分页看比较字段与缺项。从 0 开始，续传 next_comparison_offset。不授权提交。' },
           evidence_id: { type: 'string', pattern: '^E[1-9][0-9]*$', description: '配 version 单独回读一条证据。' },
           query: { type: 'string', maxLength: 200, description: '配 version 按关键词检索证据（不授权提交）。' },
           match_offset: { type: 'integer', minimum: 0, description: '固定 version 和检索条件，按 next_match_offset 继续读取。' },

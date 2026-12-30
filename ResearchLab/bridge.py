@@ -248,7 +248,7 @@ def quote_position(source, item):
                 wide_gap=bool(re.search(r' {4,}|\t', source['content'][left:right+1])))
 
 
-def comparison_view(db, state):
+def comparison_view(db, state, *, matrix_limit=40):
     """Keep legacy measurements in their snapshot, but recheck before using them for comparison."""
     invalid = []
     checked = []
@@ -268,7 +268,44 @@ def comparison_view(db, state):
                 invalid.append(item['id'])
                 item = {k: v for k, v in item.items() if k != 'measurement'}
         checked.append(item)
-    return measurements.compare(state | {'evidence': checked}) | {'needs_recheck': invalid}
+    return measurements.compare(state | {'evidence': checked}, matrix_limit=matrix_limit) | {'needs_recheck': invalid}
+
+
+def comparison_page(db, state, start):
+    """Page by evidence position, retaining unbound and excluded records in their original order."""
+    entries = state['evidence']
+    if type(start) is not int or not 0 <= start < max(1, len(entries)):
+        raise ValueError('comparison_offset 须从 0 开始，不能超出该版本证据范围。')
+    view = comparison_view(db, state, matrix_limit=None)
+    valid = {row['evidence_id']: row for row in view['matrix']}
+    excluded = set(view['needs_recheck'])
+    opposing = opposing_ids(state)
+    pdfs = {measurements.document(e, set()) for e in entries if not e['url']}
+    rows = []
+    size = 0
+    for e in entries[start:start+10]:
+        eid = e['id']
+        row = valid.get(eid)
+        if row is None:
+            row = dict(evidence_id=eid, document=measurements.document(e, pdfs), locator=e['locator'],
+                       observation_id=e['observation_id'], opposing=eid in opposing,
+                       study_role=e.get('study_role', 'unspecified'),
+                       binding='needs_recheck' if eid in excluded else 'unbound')
+        else:
+            row = row | dict(binding=row['origin'])
+        size += len(json.dumps(row, ensure_ascii=False).encode('utf8'))
+        if size > 32000:
+            if not rows:
+                raise ValueError('单条记录过长，请用 version 和 evidence_id 单独回读。')
+            break
+        rows.append(row)
+    end = start + len(rows)
+    return dict(comparison_offset=start, next_comparison_offset=end if end < len(entries) else None,
+                comparison_rows=rows, evidence_total=len(entries), matrix_total=view['matrix_total'],
+                needs_recheck_total=len(excluded), reported_field_counts=view['reported_field_counts'],
+                bound_by_origin=view['bound_by_origin'], opposing_records=view['opposing_records'],
+                opposing_documents=view['opposing_documents'], opposing_primary_documents=view['opposing_primary_documents'],
+                scope='按全版证据顺序分页；计数为整版。缺项、未绑定和须重核不构成反例。document 同组只计一份；核对原文须另读编号。')
 
 
 def interpretation_signals(text, evidence, excluded):
@@ -376,9 +413,8 @@ def citation_check(db, state, text):
     if gaps := comparison['reported_gaps']:
         details = '；'.join(f'{key}: {",".join(rows[:5])}' for key, rows in gaps.items())
         review.insert(0, '以下报告值未分项记录可比条件，按各自引文核对。缺项本身不构成反例：' + details)
-    units_only = [rid for rid, contrast in comparison['condition_differences'].items() if set(contrast) == {'unit'}]
-    if units_only:
-        review.insert(0, '已记录的分项仅发现单位写法不同，须核对量纲与换算，不能仅据此判定实验条件相异：' + ','.join(units_only[:8]))
+    if pending := comparison['pending_comparisons']:
+        review.insert(0, '须核对单位、浓度换算或检测限判据，不能仅据写法差异判定实验条件相异：' + ','.join(pending[:8]))
     if comparison['companion_disagreements']:
         review.insert(0, 'PDF 与配套 Markdown 的测量字段不一致，请回查原 PDF 并保留差异。')
     elif comparison['possible_disagreements']:
@@ -855,6 +891,8 @@ def process(db, op, args, question=None, prompt=None):
         row = db.execute('SELECT state FROM review_journal WHERE request_id=? AND version=?', (rid, target)).fetchone()
         return dict(state=json.loads(row['state']) if row else None)
     if op == 'recall':
+        if 'comparison_offset' in args and set(args) != {'version', 'comparison_offset'}:
+            raise ValueError('比较分页仅可配固定 version 和 comparison_offset。')
         if {'unlinked_after', 'observation_id', 'prompt_id', 'offset', 'length'} & args.keys():
             return read_subset(db, args)
         if (args and 'version' not in args or 'part_size' in args and 'part' not in args
@@ -875,6 +913,9 @@ def process(db, op, args, question=None, prompt=None):
         if op == 'review':
             return review_packet(db, snapshot, args)
         current = db.execute('SELECT MAX(version) FROM versions').fetchone()[0]
+        if 'comparison_offset' in args:
+            return dict(snapshot_version=target, current_version=current,
+                        **comparison_page(db, snapshot, args['comparison_offset']))
         return dict(snapshot_version=target, current_version=current, **state_view(snapshot, args))
     last = db.execute('SELECT version,state FROM versions ORDER BY version DESC LIMIT 1').fetchone()
     version, state = (last[0], json.loads(last[1])) if last else (0, None)
@@ -891,6 +932,8 @@ def process(db, op, args, question=None, prompt=None):
                 break
             latest.append(dict(row))
         result = dict(base_version=version, latest_sources=latest, recovery=recovery(db, version), **state_view(state, args))
+        if result.get('partial') and state['evidence']:
+            result['comparison_start'] = dict(version=version, comparison_offset=0)
         if state and not result.get('partial'):
             result['comparison'] = comparison_view(db, state)
             examples = []

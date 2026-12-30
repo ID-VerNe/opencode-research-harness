@@ -9,7 +9,7 @@ import re
 FIELDS = ('condition', 'metric', 'value', 'unit', 'n', 'numerator', 'denominator',
           'error', 'level', 'low', 'high', 'range_low', 'range_high',
           'subject', 'context', 'setting',
-          'analyte', 'matrix', 'method', 'concentration', 'control')
+          'analyte', 'matrix', 'method', 'concentration', 'control', 'limit_definition')
 SCHEMA = dict(type='object', additionalProperties=False,
               description='可选：用于原文单行、连续多行正文（最多4行）或带表头的 Markdown 表格单元格。照录数值字符串、科学计数法和单位。无量纲指标（如 EF、R²、AUC、F1、p 值）unit 填 dimensionless；比例计算标 calculated_percent；模型推断标 inferred。通用分层可用 subject/context/setting，实验化学亦可用 analyte/matrix/concentration。',
               required=['condition', 'metric', 'value', 'unit', 'origin'],
@@ -24,6 +24,8 @@ SCHEMA = dict(type='object', additionalProperties=False,
 SCHEMA['properties']['condition']['description'] = '逐字复制实验组或材料名；表格取一个条件单元格。不要包含指标、结果或样本量。'
 SCHEMA['properties']['metric']['description'] = '逐字复制原文中的指标名称，勿翻译或自造缩写。均值、误差、单位另填。'
 SCHEMA['properties']['n']['description'] = '仅填写 n= 之后的正整数字符串，不带 n=。'
+SCHEMA['properties']['limit_definition']['description'] = '只照录紧跟 LOD/LOQ 结果的括号判据（如 S/N = 3、3σ/slope）或同一行 Criterion 列，不能用 statistic 代替。'
+SCHEMA['properties']['concentration']['description'] = '另行明示的实验浓度，保留完整数值和单位。不能把检测限数值再当作实验浓度。'
 
 SUPERSCRIPTS = str.maketrans('⁰¹²³⁴⁵⁶⁷⁸⁹⁻⁺', '0123456789-+')
 MULTIPLY = r'(?:[×✕x*·⋅]|\\times)'
@@ -57,6 +59,10 @@ UNIT_TOKENS = (r'%|％|a\.u\.|ppm|ppb|ppt|mmHg|mg/dL|IU/[mµμu]?L|U/L|tok/s|FLO
                r'[fpnuµμmkM]?M\b|[fpnuµμmkM]?(?:mol|g|L|Hz|W)(?:(?:/|\s+)[mµμu]?L(?:⁻¹|\^-1)?)?|'
                r'cm(?:⁻¹|\^-1)|min\b|h\b|K\b|°C|℃|days?\b|weeks?\b|months?\b|years?\b')
 QUANTITY = re.compile(rf'({NUM})\s*(%|％|[fpnuµμmkM]?(?:mol|g|L|M|m|s|Hz|W)(?:/[mµμu]?L)?)(?![a-zA-Z/])')
+LIMIT = re.compile(r'\bLO[DQ]\b|\b(?:detection|quantification) limit\b|\blimit of (?:detection|quantification)\b|检[测出]限|定量限', re.I)
+CONCENTRATION = re.compile(rf'({NUM})\s*([fpnuµμmkM]?(?:M|(?:mol|g)/[mµμu]?L)|[%％])')
+CRITERION = re.compile(r'(?:(?:S/N|SNR)\s*=\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*σ\s*/\s*slope)', re.I)
+CRITERION_COLUMNS = ('criterion', '判据', '检测限判据', '定量限判据')
 DOI = re.compile(r'\b10\.\d{4,9}/[-._;()/:A-Z0-9]+', re.I)
 CITATION_NUM = re.compile(r'(?:\b(?:Fig\.?|Figure|Table|Eq\.?|Ref\.?)\s*\d+[A-Za-z]?\b|\[\d+(?:\s*[-–,]\s*\d+)*\]|\(\s*(?:19|20)\d{2}\s*\))', re.I)
 
@@ -251,6 +257,34 @@ def _limit_phrases(source):
                               value=mark['value'], unit=mark['unit'])
 
 
+ASSAY_RESULT = re.compile(
+    r'(?:The )?(?P<method>dSERS|SERS|Raman) assay for (?P<analyte>[a-zA-Z][\w@+-]*) in '
+    r'(?P<matrix>(?:\d+(?:\.\d+)?% )?(?:human )?(?:serum|plasma|blood|urine|water|buffer|PBS))'
+    rf'(?: at (?P<concentration>{CONCENTRATION.pattern}))? (?:achieved|showed|had) (?:an? )?'
+    r'(?P<metric>LOD|LOQ|limit of detection|limit of quantification|detection limit) of '
+    r'(?P<value>[^();|]{1,60}?)\s*(?P<unit>[fpnuµμm]?M|[fpnuµμm]?g/[mµμu]?L)'
+    rf'(?: \((?P<limit_definition>{CRITERION.pattern})\))?'
+    r'(?: \(n=(?P<n>\d+)(?:, (?P<replicate_type>independent|technical|biological) replicates)?\))?\.?')
+
+
+def table_conditions(names, cells, metric):
+    """Only fields explicitly named by a unique column in this table."""
+    fields = {}
+    for key, aliases in [('method', ('method', '方法')), ('concentration', ('concentration', '浓度')),
+                         ('n', ('n', 'sample size', '样本量')), ('limit_definition', CRITERION_COLUMNS)]:
+        indices = [i for i, h in enumerate(names) if h in aliases]
+        if len(indices) != 1:
+            continue
+        cell = cells[indices[0]]
+        if key == 'limit_definition' and (not LIMIT.search(metric) or not CRITERION.fullmatch(cell)):
+            continue
+        if key == 'concentration' and not CONCENTRATION.fullmatch(cell):
+            continue
+        if recorded_value({key: cell}, key):
+            fields[key] = cell
+    return fields
+
+
 def field_hints(source):
     """Suggest literal fields for a few unambiguous formats. Never create evidence."""
     lines = source['content'].splitlines()
@@ -292,11 +326,16 @@ def field_hints(source):
             for col, cell in zip(columns, cells):
                 label = re.fullmatch(r'(LOD|LOQ|RSD|Recovery)\s*\(([^()]+)\)', col)
                 if label and re.fullmatch(NUM, cell):
+                    fields = table_conditions(names, cells, label[1])
                     offer(line, table_header=header, condition=analyte, analyte=analyte,
-                          matrix=cells[names.index('matrix')], metric=label[1], unit=label[2], value=cell)
+                          matrix=cells[names.index('matrix')], metric=label[1], unit=label[2], value=cell, **fields)
                     break
             continue
         header = None
+        if not re.search(r' {4,}|\t', line) and (assay := ASSAY_RESULT.fullmatch(line)):
+            fields = {key: value for key, value in assay.groupdict().items() if value}
+            offer(line, condition=fields['analyte'], **fields)
+            continue
         # Only explicit group, statistic, error type and sample size; never infer SD from ±.
         stats = re.fullmatch(rf'(Group [\w-]+) ([\w -]+?) (mean|median) ({NUM})\s*±\s*({NUM})\s*'
                              rf'({UNIT_TOKENS})\s*\((SD|SE|SEM)\)\s*n\s*=\s*(\d+)\.?', line)
@@ -375,6 +414,39 @@ def validate(row, source):
         if not re.search(REPLICATE_LABELS[m['replicate_type']], full_text, re.I):
             raise ValueError(f'replicate_type={m["replicate_type"]} 须在原文中有明确重复类型标注，未写明请填 unspecified。')
 
+    if 'limit_definition' in m:
+        definition = m['limit_definition']
+        if origin != 'reported' or not LIMIT.search(m['metric']) or not CRITERION.fullmatch(definition):
+            raise ValueError('limit_definition 只支持明确报告的检测限或定量限判据。')
+        if table_mode:
+            cols = [i for i, h in enumerate(headers) if h.casefold() in CRITERION_COLUMNS]
+            if (len(cols) != 1 or col in cols or row_cells[cols[0]] != definition
+                    or sum(len(LIMIT.findall(h)) for i, h in enumerate(headers) if i not in cols) != 1
+                    or (headers[cols[0]] == '检测限判据' and re.search('LOQ|quantification|定量限', m['metric'], re.I))
+                    or (headers[cols[0]] == '定量限判据' and not re.search('LOQ|quantification|定量限', m['metric'], re.I))):
+                raise ValueError('limit_definition 须对应唯一的判据列和单一检测限或定量限。')
+        else:
+            # Consume only the validated parenthesis after this exact result. Leave
+            # the entire result for the normal numeric, unit and residual checks.
+            suffix = re.escape(' '.join(m['value'].split())) + r'\s*' + re.escape(m['unit'])
+            marker = r'\s*\(' + re.escape(' '.join(definition.split())) + r'\)'
+            q, count = re.subn('(' + suffix + ')' + marker, r'\1 ', q)
+            if count != 1:
+                raise ValueError('limit_definition 须逐字复制紧随本条结果的括号内判据。')
+
+    if 'concentration' in m and not CONCENTRATION.fullmatch(m['concentration']):
+        raise ValueError('concentration 需单独的完整浓度数值和单位，其他写法请保留原文待查。')
+    if not table_mode and 'concentration' in m and LIMIT.search(m['metric']):
+        # Validate the two positions before stripping any model-supplied context.
+        # Otherwise a swap can leave exactly one plausible number in the sentence.
+        cue = r'(?i:\bat\s+|\bconcentration\s*(?:of|was|=|:)\s*|浓度\s*[为是:：=]?\s*)'
+        sample = cue + re.escape(' '.join(m['concentration'].split())) + TOKEN_END
+        result = (literal(m['metric']) + r'\s*(?i:of|was|is|为|是|=|:|：)?\s*'
+                  + (COMPARATOR_PATTERNS[m['comparator']] + r'\s*' if 'comparator' in m else '')
+                  + re.escape(' '.join(m['value'].split())) + r'\s*' + re.escape(m['unit']) + TOKEN_END)
+        if len(re.findall(sample, q)) != 1 or len(re.findall(result, q)) != 1:
+            raise ValueError('concentration 需明确标注实验浓度，检测限或定量限数值须紧跟指标，不能互换。')
+
     context_fields = ('condition', 'subject', 'context', 'setting', 'analyte', 'matrix', 'method', 'concentration', 'control')
     if table_mode:
         # A value in a different column cannot supply a named stratum or sample size.
@@ -387,6 +459,9 @@ def validate(row, source):
             if k not in m:
                 continue
             named = [i for i, h in enumerate(headers) if h.casefold().split(' (')[0] in aliases[k]]
+            if k == 'concentration' and (len(named) != 1 or row_cells[named[0]] != m[k]
+                    or ('(' in headers[named[0]] and not header_has_unit(headers[named[0]], CONCENTRATION.fullmatch(m[k])[2]))):
+                raise ValueError('concentration 须对应完整的浓度列及单位。')
             fields = named or [i for i in range(len(headers)) if i != col]
             if len(named) > 1 or not any(i != col and re.search(literal(m[k]), row_cells[i]) for i in fields):
                 raise ValueError(f'{k} 必须在本行对应的条件列中出现。')
@@ -550,7 +625,8 @@ COMPARISON_AXES = {'analyte_or_subject': ('analyte', 'subject'), 'matrix_or_cont
 
 def recorded_value(m, key):
     value = m.get(key)
-    return value if value and value.casefold() not in ('unspecified', 'unknown', 'n/a', '未说明', '未知') else None
+    return value if value and value.casefold() not in ('unspecified', 'unknown', 'n/a', '未说明', '未知', '未报告',
+                                                       '未注明', 'not reported', 'not specified', 'nr', '-', '—') else None
 
 
 def missing_comparison_fields(m):
@@ -559,8 +635,11 @@ def missing_comparison_fields(m):
     for key in ('setting', 'control', 'statistic', 'n', 'replicate_type'):
         if not recorded_value(m, key):
             missing.append(key)
-    if (m.get('analyte') or m.get('matrix') or re.search(r'\bLO[DQ]\b|detection limit|limit of detection|检[测出]限', m['metric'], re.I)) and not recorded_value(m, 'concentration'):
+    limit = LIMIT.search(m['metric'])
+    if (m.get('analyte') or m.get('matrix') or limit) and not recorded_value(m, 'concentration'):
         missing.append('concentration')
+    if limit and not recorded_value(m, 'limit_definition'):
+        missing.append('limit_definition')
     if m.get('error_type') == 'unknown':
         missing.append('error_type')
     return missing
@@ -576,7 +655,7 @@ def condition_differences(rows):
     """Literal contrasts across document groups. Include the linked IDs, never impute missing values."""
     result = {}
     for field in ('analyte', 'subject', 'matrix', 'context', 'method', 'setting', 'concentration', 'control',
-                  'statistic', 'replicate_type', 'unit'):
+                  'statistic', 'limit_definition', 'replicate_type', 'unit'):
         recorded = [(row, value) for row in rows if (value := recorded_value(row, field))]
         if len({row['document'] for row, _ in recorded}) < 2:
             continue
@@ -586,7 +665,25 @@ def condition_differences(rows):
     return result
 
 
-def compare(state):
+def ranking_contrasts(rows, differences):
+    """Only compare numeric conditions within the same explicit unit or criterion family."""
+    contrasts = set(differences) - {'unit', 'concentration', 'limit_definition'}
+    for field in ('concentration', 'limit_definition'):
+        if field not in differences:
+            continue
+        by_scale = defaultdict(list)
+        for row in rows:
+            text = recorded_value(row, field) or ''
+            if field == 'concentration' and (match := CONCENTRATION.fullmatch(text)):
+                by_scale[match[2]].append((row['document'], number(match[1])))
+            elif field == 'limit_definition' and (match := CRITERION.fullmatch(text)):
+                by_scale['snr' if match[1] else 'sigma'].append((row['document'], number(match[1] or match[2])))
+        if any(len({doc for doc, _ in pairs}) > 1 and len({v for _, v in pairs}) > 1 for pairs in by_scale.values()):
+            contrasts.add(field)
+    return contrasts
+
+
+def compare(state, *, matrix_limit=40):
     groups = defaultdict(list)
     references = defaultdict(list)
     measures = defaultdict(list)
@@ -626,7 +723,7 @@ def compare(state):
                 row['observation_id'] = e['observation_id']
             if multiple:
                 row['not_recorded'] = missing_comparison_fields(m)
-            for opt in ('subject', 'context', 'setting', 'analyte', 'matrix', 'method', 'concentration', 'control',
+            for opt in ('subject', 'context', 'setting', 'analyte', 'matrix', 'method', 'concentration', 'control', 'limit_definition',
                         'comparator', 'range_low', 'range_high', 'statistic', 'error', 'error_type', 'n', 'replicate_type',
                         'numerator', 'denominator', 'level', 'low', 'high'):
                 if opt in m:
@@ -654,7 +751,7 @@ def compare(state):
         if len(entries) < 2:
             continue
         # Group exact labels only. Missing definitions are not evidence of equivalence.
-        fields = ('unit', 'method', 'setting', 'concentration', 'control', 'statistic', 'replicate_type',
+        fields = ('unit', 'method', 'setting', 'concentration', 'control', 'statistic', 'limit_definition', 'replicate_type',
                   'error_type', 'subject', 'context', 'comparator', 'origin')
         differences = [k for k in fields if len({e['measurement'].get(k) for e in entries}) > 1]
         if differences:
@@ -697,20 +794,23 @@ def compare(state):
                  e.get('study_role') not in ('review_citation', 'duplicate_report')}
     eligible = {row['evidence_id']: row for row in reported if row['evidence_id'] in local_ids}
     differences = {}
+    pending = []
     for req in state.get('requirements', []):
         if req.get('id') and len(eligible) > 1:
             linked = [eligible[eid] for eid in dict.fromkeys(req['evidence']) if eid in eligible]
             if contrast := condition_differences(linked):
                 differences[req['id']] = contrast
+                if not ranking_contrasts(linked, contrast):
+                    pending.append(req['id'])
     recorded = {field: sum(bool(recorded_value(row, field)) for row in reported)
-                for field in ('analyte', 'subject', 'matrix', 'context', 'method', 'concentration', 'statistic', 'n',
+                for field in ('analyte', 'subject', 'matrix', 'context', 'method', 'concentration', 'statistic', 'limit_definition', 'n',
                               'setting', 'control', 'replicate_type', 'error_type')}
     gaps = {axis: [row['evidence_id'] for row in reported if axis in row.get('not_recorded', [])]
-            for axis in COMPARISON_AXES}
+            for axis in (*COMPARISON_AXES, 'concentration', 'limit_definition')}
     return dict(shared_source_groups=[g for g in groups.values() if len(g) > 1],
                 opposing_records=sum(map(len, opposed)), opposing_documents=len(opposed), opposing_groups=opposed,
                 opposing_primary_documents=len(primary_opposing), reported_field_counts=recorded,
-                condition_differences=differences,
+                condition_differences=differences, pending_comparisons=pending,
                 reported_gaps={k: v for k, v in gaps.items() if v},
                 shared_doi_groups=[g for g in references.values() if len(g) > 1],
                 matching_reports=matching_reports,
@@ -724,7 +824,8 @@ def compare(state):
                 review_citations=review_citations,
                 duplicate_reports=duplicate_reports,
                 primary_study_documents=len(primary_docs),
-                matrix=matrix_rows[:40], matrix_total=len(matrix_rows), matrix_truncated=len(matrix_rows) > 40,
+                matrix=matrix_rows[:matrix_limit], matrix_total=len(matrix_rows),
+                matrix_truncated=matrix_limit is not None and len(matrix_rows) > matrix_limit,
                 bound=by_origin['reported'] + by_origin['calculated_percent'],
                 bound_by_origin=by_origin,
                 scope='not_recorded 和 reported_gaps 仅指本条未记录或未定义，须确认适用性，不能推断论文未报告。缺项本身不构成反例。condition_differences 只列条件关联文档的字段文字差异，单位须核对换算。opposing_groups 按路径、配套目录或 URL 归组，原研究角色未经核实，文档数不代表独立实验数。')

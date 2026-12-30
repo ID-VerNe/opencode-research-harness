@@ -296,6 +296,10 @@ test('a large state needs a latest index and one complete ordered series before 
   const c = await get(3, 6000)
   assert.equal(a.parts, 3)
   const index = step(latest)
+  const page = await run('research_recall', { version: 1, comparison_offset: 0 }, id)
+  assert.deepEqual(page.comparison_rows, [])
+  assert.equal(page.next_comparison_offset, null)
+  assert.equal(page.base_version, undefined)
   const after = { base_version: 1, patch: { next_checks: { add: ['最后一项'] } } }
   const truncated = step(b)
   truncated.content[0].state.content[0].text = '{'
@@ -304,7 +308,8 @@ test('a large state needs a latest index and one complete ordered series before 
   const platformCut = step(b)
   platformCut.content[0].state.metadata = { truncated: true }
   const unrelated = step({ ...b, state_json: 'x'.repeat([...b.state_json].length) })
-  for (const history of [[index], [step(a), step(b), step(c)], [index, step(a), step(c)],
+  for (const history of [[index], [step(page)], [index, step(a), step(page), step(b), step(c)],
+    [step(a), step(b), step(c)], [index, step(a), step(c)],
     [index, step(a), flagged, step(c)], [index, step(a), platformCut, step(c)], [index, step(a), unrelated, step(c)],
     [index, step({ snapshot_version: 1, matches: [{ id: 'E1' }] })],
     [index, step(a), step(b), step(b), step(c)], [index, step(a), step(await get(2, 5900)), step(c)],

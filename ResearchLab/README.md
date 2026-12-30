@@ -94,11 +94,15 @@ Markdown 的 `inline_powers` 最多提示 3 处行内公式及其紧邻的摩尔
 
 裸写 `10-13` 或 `10−15` 可能是范围、减法或上标丢失，不能直接按指数绑定。保留有乘号的 `1.2 × 10-13`、明确上标、LaTeX 与 HTML 上标；原文明示范围时 `value` 照录两个端点及连接符。近似符号也要写入 `comparator`，`ng / mL` 不得截成 `ng`。新增或修改含 `unbound_reason` 的证据时，在 `next_checks` 中写明编号和动作，如 `[E3] 核对表头单位`。其他证据的任务不能替代。历史缺项不会自动补写。
 
-`comparison.needs_recheck` 列出按当前规则无法复核的历史绑定，旧快照仍保留，比较时排除。`comparison_gaps` 提醒检查方法、单位、对照或误差类型等缺失或不同的字段。跨文件矩阵逐行列 `observation_id` 和 `not_recorded`，后者只说明本条记录未填写或未定义，须核实字段是否适用及原文是否另有说明。`reported_field_counts` 按作者报告值统计字段覆盖；`reported_gaps` 按对象、基质或场景、方法列出仍缺该字段的证据编号。只能从同一引文补录，缺项本身不构成反例。
+检测限和定量限的判据填 `limit_definition`，与 `statistic` 分开。虚构例句 `The dSERS assay for RNA-X in serum at 5 nM achieved an LOD of 2.0 fM (S/N = 3).` 中，`concentration` 为 `5 nM`，`value` 为 `2.0`，`unit` 为 `fM`，`limit_definition` 为 `S/N = 3`。只接受结果后紧邻的括号判据或同一 Markdown 行的唯一判据列，支持 `S/N`、`SNR` 等号阈值与 `3σ/slope` 这类公式。实验浓度须另有明示，保留完整数值和单位。未覆盖的句式或公式保留原文待查，勿改写以适配提示。
+
+`comparison.needs_recheck` 列出按当前规则无法复核的历史绑定，旧快照仍保留，比较时排除。`comparison_gaps` 提醒检查方法、单位、对照或误差类型等缺失或不同的字段。跨文件矩阵逐行列 `observation_id` 和 `not_recorded`，后者只说明本条记录未填写或未定义，须核实字段是否适用及原文是否另有说明。`reported_field_counts` 按作者报告值统计字段覆盖；`reported_gaps` 按对象、基质或场景、方法、适用的实验浓度和判据列出缺项编号。只能从同一引文补录，缺项本身不构成反例。
 
 `opposing_records` 统计已标反证的不同证据编号数。`opposing_groups` 按路径、配套文件或 URL 归组并保留每个编号；`opposing_documents` 是组数，`opposing_primary_documents` 只计其中含本地 `primary_study` 反证的组。仍须逐条核对和引用，角色与分组都不能证明独立实验数。矩阵最多显示 40 行，注意 `matrix_total` 和 `matrix_truncated`，上述计数覆盖全部记录。
 
-`condition_differences` 按研究条件列出关联文档间的字段文字差异及证据编号。只用本地作者报告值，排除标为综述转引或重复报告的条目。仅单位写法不同需核对量纲和换算，不能据此拒绝可比性。`shared_doi_groups` 提示已提交的 quote 或 URL 中重复出现的 DOI，可能只是共同引用了背景论文。未匹配到 DOI 也不能证明独立。
+查看超过 40 行的矩阵或大快照时，按 `comparison_start` 给出的参数调用，例如 `research_recall({"version":2,"comparison_offset":0})`。保持版本不变，每次把 `next_comparison_offset` 作为下一页偏移，直到返回 `null`。`comparison_rows` 每页最多 10 条，按全部证据的原顺序排列；`binding` 另标 `unbound`（无测量绑定）和 `needs_recheck`（旧绑定待核）。计数覆盖整版。原文用 `version` 和 `evidence_id` 另取。分页只读，提交前须重新从最新索引开始连续回读完整快照。
+
+`condition_differences` 按研究条件列出关联文档间的字段文字差异及证据编号。只用本地作者报告值，排除标为综述转引或重复报告的条目。`pending_comparisons` 提示仅存在需核对的单位、浓度或判据差异。例如 `1 nM` 和 `1000 pM` 不自动换算，也不能单凭写法认定有反证。不同判据体系需要另查定义。`shared_doi_groups` 提示已提交的 quote 或 URL 中重复出现的 DOI，可能只是共同引用了背景论文。未匹配到 DOI 也不能证明独立。
 
 原条件已关联至少两组本地文档时，更新其证据列表并加入新文档组，须在 `investigated.add` 的 `outcome` 中逐组注明新编号和维持或改变判断的理由，如 `[E4] 样本基质待核，直接排名仍未决`。配套文本与对应 PDF 同组，综述转引和重复报告不计入。撤回反证标记、更换反证原文或来源也须在新 `outcome` 中写明对应编号和理由。只在 `path` 写编号或仅填编号与标点会被拒绝。程序检查记录结构，理由是否充分须人工判断。
 
@@ -144,7 +148,7 @@ node --test test_plugin.mjs
 
 测试大状态回读和提交性能时，把 Python 命令末尾的 `test_bridge.py -v` 换为 `benchmark_local.py`；加 `--startup` 单测两种进程启动路径的 Markdown 读取耗时。列目录和读 MD/TXT 与回读一样使用基础解释器，PDF 和提交仍需离线 uv。基准只在临时库生成虚构数据，不读私有论文或原有研究库。真实模型验收另用 `validate_local.py`，参数和本机归档说明见 [验证记录](VALIDATION.md)。如需强制重新加载插件，在 OpenCode 中执行 `/reload`。
 
-`benchmark_local.py --duplicates` 在临时库中对比 5,000 个来源的查重耗时。Node 测试会终止并重启专用插件测试进程，模拟 OpenCode 的历史记录与模型输出，不会终止正在使用的 OpenCode。
+`benchmark_local.py --comparison` 用 60 份虚构 Markdown 校验矩阵分页、反证和三种分段宽度的整版摘要，并报告进程内耗时。`benchmark_local.py --duplicates` 在临时库中对比 5,000 个来源的查重耗时。Node 测试会终止并重启专用插件测试进程，模拟 OpenCode 的历史记录与模型输出，不会终止正在使用的 OpenCode。
 
 本地模型验收一次选一个场景：`--four-synth` 分两轮读四篇虚构材料；`--compact` 在临时项目降低压缩阈值并重启两次；`--resume` 保留项目默认阈值，三次独立启动，第三轮依次单独取最新修订指针、第一版查询、第二版反证和用户约束；`--large-recovery` 在虚构项目预置大快照，故意截断一次首段回执，检查重取索引、逐段读完、单次提交和新版确认；`--deep` 复查虚构统计回答；`--deep-loss` 丢弃首个真实复查回复，在同一进程按原命令 ID 续跑并核对预算。以上均会调用本地模型。故障注入和重启均不能证明实际发生了自动压缩或平台裁剪。
 

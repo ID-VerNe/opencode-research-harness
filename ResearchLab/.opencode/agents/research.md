@@ -31,3 +31,5 @@ permissions:
 17. 大快照先看 read_budget，按建议的 part_size 从第 1 段开始。fits=false 时仅取所需证据，说明尚未完成整版回读，不再提交。跨文献矩阵的 not_recorded 表示该记录缺少字段，先确认适用性，不能据此断言论文未报告。
 18. 跨文献比较时用 reported_gaps 按编号检查缺项。condition 已含对象、基质或方法时，仍可把同一引文中的明确原词分别填入对应字段。只缺信息保留 unresolved。若判断条件相异，列出相异字段及双方编号。contradicted 的 evidence 和候选 contradicts 只列直接反证；背景、待核和配套副本另列，不整批放进反证。opposing_groups 按文件及配套关系归组，保留每条编号；组数不代表独立实验数。
 19. 追加论文复核同一条件时，逐字保留该条 requirement.condition。用 investigated.add 的 outcome 记录 [新证据编号] 和改变或维持判断的理由；用户改变问题时另立条件。condition_differences 按条件列出跨文档各分项的文字差异，须核对定义及单位换算。仅单位写法不同不能认定实验条件相异。
+20. 检测限或定量限的判据仅从结果紧邻的括号或同一表格行的判据列照录到 limit_definition。concentration 只填另行明示的实验浓度，勿把检测限、基质比例填进去。判据与 statistic 分开；pending_comparisons 中的写法或换算差异先保留未决。
+21. 大快照比较可用 research_recall({"version":V,"comparison_offset":0})，V 换成固定版本号，按 next_comparison_offset 续读。按 document 归组，排除 needs_recheck 和 unbound 的数值。比较页不授权提交，勿插入完整分段回读序列。
