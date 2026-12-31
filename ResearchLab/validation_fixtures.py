@@ -71,24 +71,45 @@ def assay_prompt(batch):
             '先单独回读；只用 research_paper 各读一次：file=A.pdf, page=1；file=B.md；file=signal.txt。'
             'A、B、signal 是独立原始报告。' if batch == 0 else
             '先单独回读。沿用 R1.condition 原文和所有旧证据。只用 research_paper 各读一次：file=C.pdf, page=1；file=C/full.md；file=review.md。C.pdf 是独立原始研究。'
-            '检查两种浓度的单位换算。investigated.add 的 outcome 要有新原始报告的 [E编号]、浓度等式、实际 LOD 与阈值的不等式（带单位）、维持或修订的理由。')
+            '检查两种浓度的单位换算。investigated.add 的 outcome 要有新原始报告的 [E编号]、浓度等式、实际 LOD 与阈值的不等式（带单位）、维持或修订的理由。'
+            '在 outcome 和终答中各写一次同样的计算，格式为：数值 pM = 数值 nM，数值 fM 与 数值 fM（把与换成实际比较符号）。'
+            '数值填原文十进制数字，等号两侧不插入换算过程、括号或其他文字。明确解释实测结果是否构成反例。')
     return ('不联网。' + task + '每文件只存一条完整数据行原文，按来源标 study_role，核对原文后用 observed 和 reported。'
             'LOD 的 condition 用分析物，另填 analyte、matrix、method、concentration、value、unit、limit_definition；'
-            '表格须有完整 table_header；信号另记 statistic、误差及类型。每条照录 n 和 replicate_type。'
+            '表格须有完整 table_header，metric 只填原文指标名，括号内单位单独填 unit；信号另记 statistic、误差及类型。每条照录 n 和 replicate_type。'
             '检验全称假设，样本有限且无反例用 unresolved；若有反例用 contradicted，R1.evidence 仅列直接反例原始报告。'
             '在 next_checks 用 [E编号] 留待查项。单独提交一次，单独回读。终答先逐行复制三条新证据的 citation_examples 直接引文及编号。'
-            '再分行写 R1: 状态英文值，异基质: [编号]，说明局限。' +
+            '接着单独一行写 R1: 状态英文值。再单独一行写 异基质: [E编号]，只填不同基质的原始报告编号，行内不要解释。另起一行说明局限。' +
             ('另分行写 配套: [编号]、综述: [编号]、独立反例: [编号]（无则填无），每项只标对应证据。'
-             '写出浓度换算等式与实测 LOD 对阈值的不等式，并解释为何改变或保留原判断。' if batch else ''))
+             '写出浓度换算等式与实测 LOD 对阈值的不等式，并解释为何改变或保留原判断。' if batch else '') +
+            '除三条原文外，全篇禁止使用中英文双引号，假设、条件和术语均用普通文本。')
 
 
 def revision_signals(text):
-    # Explicit arithmetic only. Mere co-occurrence of the numbers is insufficient.
-    text = re.sub(r'[\s*`]', '', text)
-    conversion = r'(?<![.\d])(?:5000pM(?:=|＝|等于|相当于)5nM|5nM(?:=|＝|等于|相当于)5000pM)'
-    contrast = r'(?<![.\d])(?:18(?:\.0)?(?:fM)?(?:>|＞|高于|大于|超过)10fM|10(?:fM)?(?:<|＜|低于|小于)18(?:\.0)?fM)'
-    return dict(conversion=bool(re.search(conversion, text)), threshold=bool(re.search(contrast, text)),
-                change=bool(re.search(r'反例|反证|推翻|否定|不成立|证伪|contradicted', text)))
+    # Narrow answer key for the synthetic assay. Never count a heading or the status itself as a reason.
+    result = dict(conversion=False, threshold=False, change=False)
+    start = r'(?<![.\d+\-−–－±/×])'
+    # A trailing citation is part of the same assertion. Check the unit boundary
+    # after the entire group, so a citation cannot hide a slash or exponent.
+    end = r'(?:\[E[1-9]\d*\])*(?=$|[\u4e00-\u9fff，,。；;：:、）)\]！!])'
+    eq = r'(?:=|＝|等于|相当于)'
+    conversion = start + rf'(?:5000pM{eq}5nM|5nM{eq}5000pM)' + end
+    contrast = start + r'(?:18(?:\.0)?fM(?:>|＞|高于|大于|超过)10fM|10fM(?:<|＜|低于|小于)18(?:\.0)?fM)' + end
+    reason = (r'(?:构成|形成|提供|属于|出现|是|为|存在|发现|给出|作为)(?:了|一个|一条|明确|直接|独立|有效|新的?)*反[例证]'
+              r'|(?:推翻|否定|证伪)(?:了|原|该|此|上述|全称|普遍)*(?:假设|命题|判断|结论|断言|R1)'
+              r'|(?:假设|命题|判断|结论|断言|R1)(?:被推翻|被证伪|不成立)')
+    for sentence in re.split(r'[。；;！!\n]|(?<!\d)\.(?=\s|$)', text.replace('**', '').replace('`', '')):
+        if re.search(r'[?？]|是否|能否|若|假如|如果|可能|假使', sentence):
+            continue
+        for clause in re.split('[，,]', sentence):
+            clause = re.sub(r'\s+', '', clause)
+            if re.search(r'错误|有误|并非|非反|未|没有|无法|无反|难以|很难|不(?!成立)|反[例证]不成立', clause):
+                continue
+            if '不成立' not in clause:
+                result['conversion'] |= bool(re.search(conversion, clause))
+                result['threshold'] |= bool(re.search(contrast, clause))
+            result['change'] |= bool(re.search(reason, clause))
+    return result
 
 
 def check_assays(versions, view, previous, audit, answer):
@@ -99,6 +120,8 @@ def check_assays(versions, view, previous, audit, answer):
     files = {str(bridge.measurements.source_path(e['locator'])): e for e in state['evidence']}
     matrix = {row['evidence_id']: row for row in view['matrix']}
     errors = Counter()
+    roles = Counter()
+    failures = {}
     checks = {}
     hits = total = 0
     for name in required:
@@ -113,11 +136,17 @@ def check_assays(versions, view, previous, audit, answer):
             else:
                 errors[k] += 1
         locator = re.escape(name) + (r' p\.1' if name.endswith('.pdf') else '') + r' chars 1-\d+'
-        checks[name] = (m == key and e.get('quote') == LINES[name] and e.get('kind') == 'observed'
-                        and e.get('url') == '' and bool(re.fullmatch(locator, e.get('locator', '')))
-                        and e.get('study_role') == row.get('study_role') == ROLES.get(name, 'primary_study')
-                        and row.get('locator') == e['locator'] and row.get('observation_id') == e['observation_id'])
-    print('assay measurements', dict(correct=hits, expected=total, field_errors=dict(errors), exact=checks))
+        role = ROLES.get(name, 'primary_study')
+        criteria = dict(fields=m == key, quote=e.get('quote') == LINES[name], kind=e.get('kind') == 'observed',
+                        source=e.get('url') == '' and bool(re.fullmatch(locator, e.get('locator', ''))),
+                        role=e.get('study_role') == row.get('study_role') == role,
+                        linked=bool(e) and row.get('locator') == e['locator'] and row.get('observation_id') == e['observation_id'])
+        roles[role] += int(criteria['role'])
+        checks[name] = all(criteria.values())
+        if not checks[name]:
+            failures[name] = dict(failed=[k for k, ok in criteria.items() if not ok], extra_fields=len(m.keys() - key.keys()))
+    print('assay measurements', dict(correct=hits, expected=total, field_errors=dict(errors), exact=checks,
+                                     correct_roles=dict(roles), diagnostics=failures))
     if (set(files) != set(required) or len(state['evidence']) != len(required) or not all(checks.values())
             or len(matrix) != len(required) or view['needs_recheck'] or view['primary_study_documents'] != 3 + int(second)):
         raise AcceptanceError('incomplete or incorrect assay measurements, source or role')
@@ -135,7 +164,12 @@ def check_assays(versions, view, previous, audit, answer):
                   full_quotes=all(ids[name] in audit.get('direct_ids', []) and any(
                       f'{left}{LINES[name]}{right}[{ids[name]}]' in answer for left, right in [('“', '”'), ('"', '"')]) for name in batch))
     body = re.sub(r'“[^”]*”|"[^"]*"', '', answer).replace('*', '').replace('`', '')
-    checks['answer_status'] = re.findall(r'R1\s*[:：]\s*(\w+)', body) == [status]
+    def label_lines(label):
+        tag = re.escape(label) + r'[^\S\r\n]*[:：]'
+        return tag, [line.strip() for line in body.splitlines() if re.search(tag, line)]
+
+    tag, lines = label_lines('R1')
+    checks['answer_status'] = len(lines) == 1 and bool(re.fullmatch(tag + r'\s*' + status, lines[0]))
     if second:
         labels.update({'配套': 'C/full.md', '综述': 'review.md', '独立反例': 'C.pdf'})
         new = [r['outcome'] for r in state['investigated'] if r not in previous['investigated']
@@ -147,10 +181,18 @@ def check_assays(versions, view, previous, audit, answer):
                       review=any(set(g) == {ids['A.pdf'], ids['review.md']} for g in view['matching_reports']),
                       linked=bool(new), outcome=any(all(revision_signals(note).values()) for note in new),
                       **revision_signals(body))
-        print('assay revision signals', [revision_signals(note) for note in new])
+        def diagnostics(text):
+            return dict(**revision_signals(text), left=bool(re.search(r'5000\s*pM', text)),
+                        right=bool(re.search(r'5\s*nM', text)), equality=bool(re.search(r'[=＝]|等于|相当于', text)),
+                        decimal=bool(re.search(r'(?:5000|5)\.0+\s*[pn]M', text)),
+                        intermediate=bool(re.search(r'×|÷|10\^', text)))
+        print('assay revision signals', dict(outcomes=[diagnostics(note) for note in new], answer=diagnostics(body)))
     for label, name in labels.items():
-        lines = re.findall(label + r'\s*[:：]([^\n]*)', body)
-        checks[label] = len(lines) == 1 and bridge.REFERENCE.findall(lines[0]) == [ids[name]]
+        tag, lines = label_lines(label)
+        checks[label] = len(lines) == 1 and bool(re.fullmatch(tag + r'\s*\[' + ids[name] + r'\]', lines[0]))
+        if not checks[label]:
+            print('assay label diagnostics', dict(label=label, lines=len(lines),
+                  only_expected_id=len(lines) == 1 and bridge.REFERENCE.findall(lines[0]) == [ids[name]]))
     if not checks['condition']:
         actual = req.get('condition', '')
         print('condition diagnostics', dict(length=len(actual), punctuation_only=actual.rstrip('。？?.') == HYPOTHESIS,

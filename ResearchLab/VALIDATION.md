@@ -1,8 +1,68 @@
-# ResearchLab 验证记录 · 2026-12-30
+# ResearchLab 验证记录 · 2026-12-31
 
 环境：Windows、OpenCode 2.7.0、Node.js 22、uv 离线缓存、Python 3.12。科研模型测试均在专用会话运行，核对 OpenCode 的 `providerID=magpie`、`id=group/local-origin-qwen4-35b-a3b`、`variant=xhigh`。这是 OpenCode 记录的路由与档位；没有检查服务端的权重文件。模型与全局配置保持原样。
 
-## 最新验收 · 分批字段、比较分页和复查断点（2026-12-30）
+## 最新验收 · 本地推理连接失败、成对验收与比较页（2026-12-31）
+
+### 真实平台调用失败：P1 未得到模型回答
+
+基线 `7787308`，沿用已有工作区修改。在 `ResearchLab/` 执行 `uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 validate_local.py --assay-synth`。仅使用虚构材料。启动 SHA-256 前 12 位：`ichnia.js=653e1beb995f`、`bridge.py=43f8dd519206`、`measurements.py=f8652e1b6342`、`validate_local.py=c15385b671d5`、`research.md=c44c2f190ea9`、`validation_fixtures.py=88573157e707`，插桩项目 `ada575977f84`。
+
+- 首步 1,132.1 秒，退出码 1。11 条主请求记录（含 10 次平台重试）均为指定本地路由、`research`、`xhigh`；辅助生成、压缩请求和完成压缩均为 0。唯一助手记录同路由同档位，以错误结束，无正常输出或有效 idle 审计。`diagnostics []`，`Local validation stopped: request or model record failed`。
+- 对这次归档验收的错误做脱敏分类：外层状态 200，错误消息含 502 和本机连接被主动拒绝。Magpie 的模型目录返回 200 并列出目标路由，但 Windows 查到 `127.0.0.1:8090` 无监听进程。没有改路由、启动其他模型或重启用户服务。目标推理服务恢复前停止相关实跑。
+- 两批均未评分；读取、重复及无效读取、成功及失败提交均为 0。无可用的输入峰值、累计输入或缓存统计。不能填成零分或宣称验证通过。`--assay-control` 未发请求。上轮字段分数不合并到本轮。
+
+### 离线程序与模拟平台
+
+- `test_bridge.py -v`：92/92（13.777 秒）。先构造正反例，复现正确换算后接编号被拒、否定的反例理由及角色标签被接受，另有 4 个错误状态行被接受。现按完整单位边界及单行核对状态、来源角色与编号；仅用于这道虚构题。逐项打印实际字段、角色命中和失败类别。见 [#29](https://github.com/ID-VerNe/opencode-research-harness/issues/29)、[#33](https://github.com/ID-VerNe/opencode-research-harness/issues/33)。`failure_signals` 只从错误和重试事件的状态、消息及 stderr 提取白名单类别，拒绝输出原始错误；见 [#34](https://github.com/ID-VerNe/opencode-research-harness/issues/34)。
+- `--assay-pair` 在首次请求之前准备两份副本，撤销隐藏提示的单处插桩后逐文件核对摘要；两组按 `--assay-synth`、`--assay-control` 顺序执行。只有已通过路由与终答摘要核对的指定答案断言失败可继续另一组，最终仍报失败。测试覆盖代码漂移、错误路由和失败传播。
+- `--history-synth` 离线测试通过：脚本导入 v1、v2，测试以模拟提交修订为 v3；核对反证新增、撤回、旧证据、撤回理由、待查项替换，三页共 25 项变化及两条长约束。拒绝漏页、调序、混版冒充 `matched`、原文缺字和错误约束。真实三次启动仍待验。见 [#30](https://github.com/ID-VerNe/opencode-research-harness/issues/30)。
+- **仅演练副本构建，未调用模型**：替换执行入口后验证插桩项目带提示 `00d0aa12784a`、无提示 `71108e6cd585`、历史 `00d0aa12784a`。文件 `ichnia.js=ba6c31e61303`、`bridge.py=d2f58eb1a934`、`measurements.py=f8652e1b6342`、`validate_local.py=d0652b756633`、`research.md=c44c2f190ea9`、`validation_fixtures.py=281580fc402b`、历史场景另含 `validation_history.py=a04db90f92e4`。实际启动时须重新记录。
+- `node --test test_plugin.mjs`：9/9（174.155 秒），模拟 OpenCode 历史和模型生成，使用真实桥接。常规及紧凑比较页均不能替代完整分段回读或授权提交。`node --check .opencode/plugins/ichnia.js` 和根目录 `git -c core.safecrlf=false diff --check` 通过。
+
+### P4 离线基准与未验范围
+
+- `benchmark_local.py --comparison`：临时库 60 条记录、6 页，逐页合并 `comparison_common` 后与完整页面全部字段相等。紧凑 JSON 编码下，普通页合计 29,692 UTF-8 字节，启用 `comparison_compact` 后 18,808 字节，减少 36.66%。数值、证据编号、来源、绑定、反证仍留在每行。此处只测回执字节，实际 token、缓存和模型使用效果待验。完整状态 26,640 字符，按 6,000 / 10,000 / 16,000 字符重组分别 5 / 3 / 2 段，摘要一致。
+- `benchmark_local.py`：两版完整读取 10 次、65,473 字符、49.48 ms；单页变化 1 次、244 字符、4.39 ms。`--startup` 每种路径 7 次，Markdown 新进程中位数 uv 863.87 ms、基础解释器 216.94 ms。与本地验收并行运行，耗时受机器负载影响。
+- 仍未验证：修复后的两批严格对照、三次真实历史回读、默认 256k 自然多次压缩及跨日恢复、多候选的统计纠错与选优、完整隔离 OpenCode 服务中断恢复、约 60 篇真实论文。未重复已通过的昂贵场景。
+
+## 历史验收 · 单行字段任务、相邻版变化和中断续跑（2026-12-30）
+
+基线 `7787308`。以下模型验收全部使用虚构文件，在独立项目中串行运行。指纹取启动时 SHA-256 前 12 位；插桩项目不含论文、上游和验收脚本。共同文件 `ichnia.js=9aee341e113d`、`bridge.py=4b59a96146fa`、`measurements.py=e64cde80f2a3`、`validate_local.py=c15385b671d5`、`research.md=1bccee489a4f`。后续开发的变更页、复查续跑和插件纠正提示未计入这些启动副本。
+
+### 真实本地 Qwen · 两批虚构材料
+
+单行版 `validate_local.py --assay-synth`：`validation_fixtures.py=ebbc09de60a0`，项目 `7f468027f862`。主请求和助手 12/12，辅助生成、压缩请求与完成压缩均为 0。两批实际收到的问题都与提交的单行问题相同。
+
+| 批次 | 秒 | 主请求 | 单步输入峰值 | 累计输入 | 缓存读 | 回读上下文总耗时 ms | 保存字段 | 三条新引文 | 结果 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| v1 | 154.1 | 5 | 27,046 | 79,925 | 73,548 | 35.35 | 35/35 | 3/3 | 逐字条件、`unresolved` 和终答通过 |
+| v2 | 284.1 | 7 | 69,769 | 327,341 | 313,051 | 83.09 | 71/71 | 3/3 | `failed assay checks: final_audit, outcome, conversion` |
+
+v2 的字段数包含 v1，新增 36/36。每批 3 次有效读取、1 次成功提交，均无重复读取、工具错误、失败提交或裁剪。v2 保留原先 3 条证据和条件，`contradicted` 仅关联 C 的原始报告，配套与综述分开，阈值方向正确。纠正一次后仍有一个未关联编号的双引号片段；修订记录与终答都未识别到浓度等式。原诊断不能区分未写换算和格式不符，不能据此认定算错。关联 [#14](https://github.com/ID-VerNe/opencode-research-harness/issues/14)、[#28](https://github.com/ID-VerNe/opencode-research-harness/issues/28)。
+
+### 同版对照 · 真实本地 Qwen，首批均停止
+
+固定上列五个程序文件，换用 `validation_fixtures.py=a091c6f538fe`，在同一份临时代码副本中依次执行 `validate_local.main('--assay-synth')` 和 `validate_local.main('--assay-control')`。两组共用问题和断言，分别新建会话与项目；无提示组只在临时副本隐藏 `field_hints`。执行包装器允许首组在路由与终答摘要核对成功、随后 `failed assay checks` 时继续独立对照。**两组首批均失败，第二批均未运行**。每批恰好 3 个新来源、1 次成功提交，重复读取、无效读取、失败提交、工具错误、缓存写、裁剪、辅助生成、压缩请求与完成压缩均为 0。
+
+| 组别 / 项目指纹 | 秒 | 主请求与助手 | 单步峰值 | 累计输入 | 缓存读 | 上下文总耗时 ms | 实际字段 | 结果 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 带提示 `7f468027f862` | 149.9 | 7/7 | 29,239 | 129,768 | 108,035 | 37.34 | 35/35 | `failed assay checks: final_audit, 异基质` |
+| 无提示 `3e67278b9667` | 166.5 | 5/5 | 28,755 | 82,435 | 59,879 | 34.68 | 34/35 | `incomplete or incorrect assay measurements, source or role` |
+
+带提示组：三条整行引文均核对通过，一次自动纠正后仍有一处未关联双引号；异基质标签未通过。无提示组：程序审计 `matched`、三条直接引文命中，但 B 表格 `metric` 与答案不符，停止于字段核验，后续整行、条件和标签断言未执行。提示回执计数分别为 3 和 0，未用作评分。仅一次首批对照，不能推断提示的总体收益或第二批表现。
+
+**上述对照之后的修复仅完成离线回归。** 两批均要求除直接引文外不用双引号，异基质编号单列；已识别的 `LOD/LOQ/RSD/Recovery (单位)` 列要求指标名和单位分填。离线确认旧版可把 `LOD (fM)` 连同单位填进 `metric`。模型日志只有偏差字段名，不能断定模型提交的正是这种写法。见 [#32](https://github.com/ID-VerNe/opencode-research-harness/issues/32)。
+
+### 离线与模拟
+
+- `test_bridge.py -v`：88/88。旧 `revision_signals` 把带负号、复合单位、否定、问句及栏目名误收为有效证据，新增两项验收器测试先见 21 个断言失败，再修复。现在按分句核对两个完整单位、方向与肯定理由。只用于指定虚构题，不作通用自然语言判断。见 [#29](https://github.com/ID-VerNe/opencode-research-harness/issues/29)。
+- `benchmark_local.py`：临时库 1,000 个来源、250 条证据、21 个版本，最后两版仅多一条待查项。实际重组两版并核对各自摘要，2 个索引及 8 段合计 10 次调用，状态正文 65,473 字符，35.00 ms；相同任务的变更页 1 次、紧凑回执 244 字符、4.54 ms。20 对相邻版本的变更页中位 3.82 ms、最大 5.26 ms。此处为进程内实测，未计启动和模型输入；没有以变更页代替提交所需的完整快照。见 [#30](https://github.com/ID-VerNe/opencode-research-harness/issues/30)。
+- 基准复跑完整读取 33.56 ms、变更页 4.14 ms，20 对相邻版变更页中位 3.79 ms。只读索引不会给提交授权；混版回答不通过单版复核。重新完整回读、成功提交并完整确认新版后可按新版检查。
+- `node --test test_plugin.mjs`：9/9，真实 Python 桥接及插件子进程，OpenCode 历史与生成均模拟。新增续跑测试修改前为 `0 !== 1`。在第 3 次预留后仅终止本测试的子进程，新用户消息指定续跑，恢复原命令 ID、C1 和审计，再请求 1 次，累计 4 次。压缩、插入问题、缺断点、已完成工具及完成后重入均未产生额外请求。`node --check .opencode/plugins/ichnia.js` 与根目录 `git -c core.safecrlf=false diff --check` 通过。见 [#31](https://github.com/ID-VerNe/opencode-research-harness/issues/31)。
+- 未验：默认 256k 单步上下文自然压缩、多次压缩与跨日恢复、真实多候选的统计错误修复与反证保留、完整隔离 OpenCode 服务中断后恢复，以及约 60 篇真实论文提取。不将累计输入视为单步上下文。
+
+## 历史验收 · 分批字段、比较分页和复查断点（2026-12-30）
 
 接手基线 `a65ab2f`。全部模型调用按下表串行执行，只用虚构材料。各次按启动副本记录 SHA-256 前 12 位；项目列覆盖临时项目内的插桩、配置和代码，不含 `papers/`、上游及验收脚本。`measurements.py` 为 `e64cde80f2a3`，`research.md` 为 `1bccee489a4f`。所有已列主请求及实际助手均匹配指定本地 Qwen `xhigh`，辅助生成、压缩请求和完成压缩均为 0。
 

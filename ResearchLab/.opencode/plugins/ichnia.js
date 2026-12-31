@@ -75,6 +75,16 @@ function readVersion(steps, includeSnapshots = false) {
         }
       }
       if (!Number.isSafeInteger(result.snapshot_version)) continue
+      if ('previous_version' in result) {
+        // Both snapshots informed the answer. A delta cannot be a complete read of either one.
+        if (includeSnapshots) {
+          versions.add(result.previous_version)
+          versions.add(result.snapshot_version)
+        } else versions.clear()
+        index = parts = undefined
+        complete = false
+        continue
+      }
       if (includeSnapshots) {
         versions.add(result.snapshot_version)
         if (calls.length === 1 && !result.partial && result.state) complete = true
@@ -183,7 +193,7 @@ async function repairProblem(sessionID, answer) {
   if (report.unlinked_quotes > 0) {
     const ids = report.quoted_ids.slice(0, 6).map(id => `[${id}]`).join('')
     if (ids) problem += `保留已匹配的直接引文和编号 ${ids}。`
-    problem += '逐行核对。直接引文可从 citation_examples 整条复制。其余内容用自己的话概述并标出处。'
+    problem += '逐行核对。直接引文可从 citation_examples 整条复制。其余内容用自己的话概述并标出处，假设、条件、术语和标题去掉中英文双引号。'
   }
   return { status: report.status, problem }
 }
@@ -536,6 +546,21 @@ function sameModel(a, b) {
   return !!a && !!b && a.id === b.id && a.providerID === b.providerID && a.variant === b.variant
 }
 
+const resumeDeep = /^\s*\[research-review-deep\]\s+续跑(?:\s|$)/
+
+function interruptedReview(messages, end) {
+  const start = messages.slice(0, end).findLastIndex(m => m.type === 'user')
+  const original = messages[start]
+  if (!original?.id || !/^\s*\[research-review-deep\]/.test(original.text) || resumeDeep.test(original.text)) return
+  const steps = messages.slice(start + 1, end)
+  if (steps.some(m => m.type === 'compaction' || m.type === 'synthetic' ||
+      m.type === 'assistant' && (m.agent !== 'research' || m.finish === 'stop'))) return
+  const tools = steps.filter(m => m.type === 'assistant').flatMap(m => m.content.filter(p => p.type === 'tool'))
+  if (tools.length !== 1 || tools[0].name !== 'research_recall' || tools[0].state.status !== 'error' ||
+      tools[0].state.input?.review_last_answer !== true) return
+  return { command: original, answer: finalAnswer(messages, start) }
+}
+
 function installReview(ctx) {
   const requests = new Map()
   const hook = async event => {
@@ -550,7 +575,7 @@ function installReview(ctx) {
     event.options.maxTokens = Math.min(4096, event.options.maxTokens ?? 4096)
     job.used = true
   }
-  async function run(call, answer, command) {
+  async function run(call, answer, command, resumeOnly = false) {
     const deep = command?.text?.trimStart().startsWith('[research-review-deep]')
     if (!deep && !command?.text?.trimStart().startsWith('[research-review]')) return { status: 'unavailable', reason: '仅在复查命令中启用。' }
     const { sessionID, signal } = call
@@ -560,7 +585,7 @@ function installReview(ctx) {
     if (!sameModel(model, answer.model)) return { status: 'unavailable', calls: 0, verification_passed: false,
       reason: '无法确认当前模型、服务商和档位与上一轮实际回答一致，未请求复查。' }
     const packet = await bridge('review', sessionID, { request_id: command.id, question: answer.prompt, deep,
-      text: answer.text, version: answer.version }, signal)
+      text: answer.text, version: answer.version, resume_only: resumeOnly }, signal)
     if (packet.error) return { status: 'unavailable', calls: 0, verification_passed: false, reason: packet.error }
     let calls = 0
     async function generate(input, instruction) {
@@ -765,6 +790,14 @@ export default {
             }
             if (isAuditCall) {
               const end = messages.findLastIndex(m => m.type === 'user')
+              if (args.review_last_answer && resumeDeep.test(messages[end]?.text)) {
+                const prior = interruptedReview(messages, end)
+                const report = prior ? await review.run(call, prior.answer, prior.command, true) : {
+                  status: 'unavailable', calls: 0, verification_passed: false,
+                  reason: '仅能续跑紧邻的中断深度复查。缺少原命令、已完成或经过压缩时无法续跑。',
+                }
+                return { content: JSON.stringify({ last_answer_review: report }) }
+              }
               const answer = end > 0 ? finalAnswer(messages, end) : undefined
               if (args.review_last_answer) {
                 const report = await review.run(call, answer, messages[end])
@@ -848,6 +881,8 @@ export default {
           unlinked_after: { type: 'integer', minimum: 0, description: '从 0 开始分页找未曾入证的来源，后续传 next_after。' },
           version: { type: 'integer', minimum: 1 },
           comparison_offset: { type: 'integer', minimum: 0, description: '仅配固定 version，按证据顺序分页看比较字段与缺项。从 0 开始，续传 next_comparison_offset。不授权提交。' },
+          comparison_compact: { type: 'boolean', description: '仅配 version 和 comparison_offset。true 时本页相同字段提到 comparison_common，逐行合并，禁止跨页沿用。' },
+          change_offset: { type: 'integer', minimum: 0, description: '仅配 version≥2，查看相对前一版的净变化（含反证身份变化）。从 0 起，按 next_change_offset 续读。不能确认单版或授权提交。' },
           evidence_id: { type: 'string', pattern: '^E[1-9][0-9]*$', description: '配 version 单独回读一条证据。' },
           query: { type: 'string', maxLength: 200, description: '配 version 按关键词检索证据（不授权提交）。' },
           match_offset: { type: 'integer', minimum: 0, description: '固定 version 和检索条件，按 next_match_offset 继续读取。' },

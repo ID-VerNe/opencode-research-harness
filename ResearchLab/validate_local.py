@@ -16,12 +16,40 @@ import time
 
 import bridge
 import validation_fixtures as fixtures
+import validation_history
 from validation_fixtures import AcceptanceError
 
 
 ROOT = Path(__file__).resolve().parent
 MODEL = 'magpie/group/local-origin-qwen4-35b-a3b#xhigh'
 STATS_LINE = 'Group A signal mean 3.20 ± 0.12 mM (SD) n=24'
+
+
+def failure_signals(events, stderr):
+    """Classify CLI failures without printing provider messages or response bodies."""
+    labels = set()
+    messages = [stderr.decode('utf8', 'replace')]
+    for event in events:
+        if event.get('type') not in ('retry', 'error'):
+            continue
+        error = event.get('error', event)
+        if isinstance(error, dict):
+            for key in ('status', 'statusCode'):
+                code = error.get(key)
+                if type(code) is int and 400 <= code <= 599:
+                    labels.add(f'http_{code}')
+            messages.append(str(error.get('message', '')))
+        elif isinstance(error, str):
+            messages.append(error)
+    text = '\n'.join(messages).lower()
+    labels.update('http_' + code for code in re.findall(r'\bhttp(?:/\d(?:\.\d)?)?\s+([45]\d\d)\b', text))
+    for tag, pattern in [('connection_refused', 'refused|拒绝连接'), ('connection_reset', 'econnreset|connection reset'),
+                         ('timeout', 'timeout|timed out|超时'), ('rate_limit', 'rate limit|too many requests'),
+                         ('not_found', 'not found'), ('unavailable', 'unavailable'), ('invalid_model', 'invalid model'),
+                         ('unexpected_route', 'unexpected route'), ('permission_denied', 'permission denied')]:
+        if re.search(pattern, text):
+            labels.add(tag)
+    return sorted(labels) or ['other']
 
 
 def paper_receipt(data, args):
@@ -355,6 +383,15 @@ def link_samples(lab, aliases):
         os.link(path, target)
 
 
+def toggle_assay_hints(content, *, restore=False):
+    newline = b'\r\n' if b'\r\n' in content else b'\n'
+    marker = b'    if hints:' + newline + b'        extra.update(field_hints='
+    hidden = b'    hints = []' + newline + marker
+    if content.count(marker) != 1 or content.count(hidden) != int(restore):
+        raise AcceptanceError('unexpected control instrument')
+    return content.replace(hidden, marker) if restore else content.replace(marker, hidden)
+
+
 def prepare(base, real, *, queued=False, compact=False, review_loss=False, staged=False, clipped=False, control=False):
     import _winapi
     _winapi.CreateJunction(str(ROOT.parent / 'Ichnia'), str(base / 'Ichnia'))
@@ -368,11 +405,9 @@ def prepare(base, real, *, queued=False, compact=False, review_loss=False, stage
     if control:
         # Identical validator and prompts. Hide only the suggestions, in the disposable copy.
         module = lab / 'bridge.py'
-        source = module.read_text(encoding='utf8')
-        marker = '    if hints:\n        extra.update(field_hints='
-        if real or queued or compact or review_loss or clipped or source.count(marker) != 1:
+        if real or queued or compact or review_loss or clipped:
             raise AcceptanceError('invalid synthetic assay control')
-        module.write_text(source.replace(marker, '    hints = []\n' + marker), encoding='utf8')
+        module.write_bytes(toggle_assay_hints(module.read_bytes()))
     plugin = Path('.opencode/plugins/ichnia.js')
     (lab / plugin).parent.mkdir()
     text = (ROOT / plugin).read_text(encoding='utf8')
@@ -536,9 +571,7 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
         raise AcceptanceError('unexpected tool')
     if (names != {MODEL} or any(c.get('agent') != 'research' for c in calls) or not any(c['kind'] == 'primary' for c in fresh)
             or result.returncode or any(e['type'] == 'error' for e in events)):
-        errors = result.stderr.decode('utf8', 'replace').lower()
-        print('diagnostics', [s for s in ('not found', 'unavailable', 'timeout', 'refused', 'invalid model',
-                                           'unexpected route', 'permission denied') if s in errors])
+        print('diagnostics', failure_signals(events, result.stderr))
         raise AcceptanceError('request or model record failed')
     if not reports or any(r['assistants'] <= 0 or r['assistants'] != r['matching'] for r in reports):
         raise AcceptanceError('missing or unexpected assistant model')
@@ -971,33 +1004,79 @@ def report(lab, session, *, require_stats=False, scenario=None, previous=None, a
         return state
 
 
+def project_digest(lab, *, normalize_control=False):
+    snapshot = hashlib.sha256()
+    for path in sorted(p for p in lab.rglob('*') if p.is_file() and 'papers' not in p.relative_to(lab).parts):
+        content = path.read_bytes()
+        if normalize_control and path == lab / 'bridge.py':
+            content = toggle_assay_hints(content, restore=True)
+        snapshot.update(path.relative_to(lab).as_posix().encode() + b'\0' + hashlib.sha256(content).digest())
+    return snapshot.hexdigest()
+
+
+def assay_series(lab, mode):
+    sid = previous = None
+    for index, names in enumerate(fixtures.BATCHES):
+        fixtures.write_assays(lab, index)
+
+        def check_batch(session, trace, audit, answer):
+            nonlocal previous
+            papers = [json.loads(p['state']['output']) for p in trace if p['tool'] == 'research_paper']
+            exposed = [bool(p.get('field_hints')) for p in papers]
+            if any(flag != (mode == '--assay-synth') for flag in exposed):
+                raise AcceptanceError('unexpected assay reads or field hint exposure')
+            previous = report(lab, session, scenario='assay', previous=previous, audit=audit, answer=answer)
+            if len(papers) != len(names):
+                raise AcceptanceError('unexpected assay reads or field hint exposure')
+
+        sid = run(lab, fixtures.assay_prompt(index), sid, check_quotes=3, quote_files=names, verify=check_batch)
+
+
+def assay_pair(base, fingerprints):
+    # Stage both before the first request. During inference the working tree may change.
+    projects = {}
+    for mode, name in (('--assay-synth', 'exposed'), ('--assay-control', 'hidden')):
+        (base / name).mkdir()
+        lab = prepare(base / name, False, control=name == 'hidden')
+        projects[mode] = lab, project_digest(lab)
+    if project_digest(projects['--assay-control'][0], normalize_control=True) != projects['--assay-synth'][1]:
+        raise AcceptanceError('assay projects differ beyond field hints')
+    failures = []
+    for mode, (lab, digest) in projects.items():
+        if project_digest(lab) != digest:
+            raise AcceptanceError('staged assay project changed')
+        print('launch sources', mode, fingerprints, 'instrumented project', digest[:12], flush=True)
+        try:
+            assay_series(lab, mode)
+        except AcceptanceError as exc:
+            # Only independent answer-key failures after route and idle checks are recoverable.
+            if not str(exc).startswith(('failed assay checks:', 'incomplete or incorrect assay measurements, source or role')):
+                raise
+            failures.append(f'{mode}: {exc}')
+            print('assay failed', failures[-1], flush=True)
+    if failures:
+        raise AcceptanceError('; '.join(failures))
+
+
 def main(mode):
     if mode not in MODES:
         raise AcceptanceError('unknown validation mode')
     with tempfile.TemporaryDirectory(prefix='local-acceptance-', dir=ROOT.parent) as tmp:
         sources = ('.opencode/plugins/ichnia.js', 'bridge.py', 'measurements.py', 'validate_local.py', '.opencode/agents/research.md', 'validation_fixtures.py')
+        if mode == '--history-synth':
+            sources += ('validation_history.py',)
         fingerprints = {Path(name).name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()[:12] for name in sources}
+        if mode == '--assay-pair':
+            return assay_pair(Path(tmp), fingerprints)
         lab = prepare(Path(tmp), mode in ('--two-papers', '--three-papers'), staged=mode == '--three-papers',
                        queued=mode == '--queued', compact=mode == '--compact',
                        review_loss=mode == '--deep-loss', clipped=mode == '--large-recovery', control=mode == '--assay-control')
-        snapshot = hashlib.sha256()
-        for path in sorted(p for p in lab.rglob('*') if p.is_file() and 'papers' not in p.relative_to(lab).parts):
-            snapshot.update(path.relative_to(lab).as_posix().encode() + b'\0' + hashlib.sha256(path.read_bytes()).digest())
-        print('launch sources', mode, fingerprints, 'instrumented project', snapshot.hexdigest()[:12], flush=True)
-        if mode in ('--assay-synth', '--assay-control'):
-            sid = previous = None
-            for index, names in enumerate(fixtures.BATCHES):
-                fixtures.write_assays(lab, index)
-
-                def check_batch(session, trace, audit, answer):
-                    nonlocal previous
-                    previous = report(lab, session, scenario='assay', previous=previous, audit=audit, answer=answer)
-                    papers = [json.loads(p['state']['output']) for p in trace if p['tool'] == 'research_paper']
-                    if len(papers) != len(names) or any(bool(p.get('field_hints')) != (mode == '--assay-synth') for p in papers):
-                        raise AcceptanceError('unexpected assay reads or field hint exposure')
-
-                sid = run(lab, fixtures.assay_prompt(index), sid, check_quotes=3, quote_files=names, verify=check_batch)
+        print('launch sources', mode, fingerprints, 'instrumented project', project_digest(lab)[:12], flush=True)
+        if mode == '--history-synth':
+            report(lab, validation_history.exercise(lab, run))
             return
+        if mode in ('--assay-synth', '--assay-control'):
+            return assay_series(lab, mode)
         if mode == '--comparison-synth':
             first = '不联网，不提交。只调用一次 research_recall({})，答目前版本。'
             sid = run(lab, first)
@@ -1165,8 +1244,8 @@ def main(mode):
         report(lab, sid, scenario='companion', previous=first)
 
 
-MODES = ('--pilot', '--stats', '--deep', '--deep-loss', '--queued', '--compact', '--resume', '--large-recovery', '--platform-clip',
-         '--dsers-synth', '--four-synth', '--assay-synth', '--assay-control', '--comparison-synth', '--two-papers', '--three-papers')
+MODES = ('--pilot', '--stats', '--deep', '--deep-loss', '--queued', '--compact', '--resume', '--history-synth', '--large-recovery', '--platform-clip',
+         '--dsers-synth', '--four-synth', '--assay-synth', '--assay-control', '--assay-pair', '--comparison-synth', '--two-papers', '--three-papers')
 
 
 if __name__ == '__main__':

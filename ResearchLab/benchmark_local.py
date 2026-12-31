@@ -102,17 +102,28 @@ def comparison():
         request('commit', dict(base_version=0, patch=dict(requirements=dict(add=[req]), evidence=dict(add=records))))
         head = request('recall', {})
         offset = 0
-        rows, sizes = [], []
+        rows, sizes, compact_sizes = [], [], []
+        def byte_size(data):
+            return len(json.dumps(data, ensure_ascii=False, separators=(',', ':')).encode('utf8'))
+
         while offset is not None:
             page = request('recall', dict(version=1, comparison_offset=offset))
+            packed = request('recall', dict(version=1, comparison_offset=offset, comparison_compact=True))
+            compact_sizes.append(byte_size(packed))
+            shared = packed.pop('comparison_common')
+            packed['comparison_rows'] = [shared | r for r in packed['comparison_rows']]
+            if packed != page or 'matrix' in shared:
+                raise RuntimeError('compact comparison changed a field or mixed strata')
             rows.extend(page['comparison_rows'])
-            sizes.append(len(json.dumps(page, ensure_ascii=False).encode('utf8')))
+            sizes.append(byte_size(page))
             offset = page['next_comparison_offset']
         if ([r['evidence_id'] for r in rows] != [e['id'] for e in records] or page['matrix_total'] != 60
                 or [r['evidence_id'] for r in rows if r['opposing']] != req['evidence'] or page['needs_recheck_total']
                 or page['reported_field_counts']['limit_definition'] != 60):
             raise RuntimeError('incomplete comparison fixture')
         print('comparison', dict(records=len(rows), pages=len(sizes), page_max_bytes=max(sizes), chars=head['state_chars']))
+        print('comparison payload', dict(total_bytes=sum(sizes), compact_bytes=sum(compact_sizes),
+                                         saving_pct=round(100*(1-sum(compact_sizes)/sum(sizes)), 2)))
         measure('matrix_page', 'recall', lambda i: dict(version=1, comparison_offset=i%6*10))
         for width in (6000, 10000, 16000):
             n = math.ceil(head['state_chars']/width)
@@ -148,6 +159,33 @@ def main():
         measure('latest', 'recall', lambda _: {})
         measure('evidence', 'recall', lambda i: dict(version=i+1, evidence_id='E2'))
         measure('query', 'recall', lambda i: dict(version=i+1, query='E250'))
+        measure('changes', 'recall', lambda i: dict(version=i+2, change_offset=0))
+        # Compare equivalent read-only tasks: recover the sole new pending item.
+        full_size = parts = 0
+        snapshots = []
+        start = perf_counter()
+        for v in (20, 21):
+            head = request('recall', dict(version=v))
+            parts += head['parts']
+            raw = ''.join(request('recall', dict(version=v, part=part))['state_json']
+                          for part in range(1, head['parts'] + 1))
+            if len(raw) != head['state_chars'] or hashlib.sha256(raw.encode()).hexdigest() != head['state_sha256']:
+                raise RuntimeError('unexpected snapshot reassembly')
+            snapshots.append(json.loads(raw))
+            full_size += len(raw)
+        first, last = snapshots
+        if last != first | dict(next_checks=first['next_checks'] + ['19']):
+            raise RuntimeError('unexpected snapshot changes')
+        full_ms = (perf_counter() - start) * 1000
+        start = perf_counter()
+        delta = request('recall', dict(version=21, change_offset=0))
+        change_ms = (perf_counter() - start) * 1000
+        if delta['changes'] != [dict(field='next_checks', after='19')] or delta['next_change_offset'] is not None:
+            raise RuntimeError('unexpected revision index')
+        change_size = len(json.dumps(delta, ensure_ascii=False, separators=(',', ':')))
+        print('read_only_changes', dict(full_state_chars=full_size, full_parts=parts, full_calls=parts+2,
+                                        full_ms=round(full_ms, 2), change_receipt_chars=change_size,
+                                        change_pages=1, change_ms=round(change_ms, 2)))
         measure('unlinked', 'recall', lambda _: dict(unlinked_after=0))
         end = request('resume', {})
         if (end['version'], end['sources'], end['unlinked_count'], end['progress']['counts']['evidence']) != (21, 1000, 750, 250):

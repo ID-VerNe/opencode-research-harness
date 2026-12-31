@@ -271,7 +271,7 @@ def comparison_view(db, state, *, matrix_limit=40):
     return measurements.compare(state | {'evidence': checked}, matrix_limit=matrix_limit) | {'needs_recheck': invalid}
 
 
-def comparison_page(db, state, start):
+def comparison_page(db, state, start, *, compact=False):
     """Page by evidence position, retaining unbound and excluded records in their original order."""
     entries = state['evidence']
     if type(start) is not int or not 0 <= start < max(1, len(entries)):
@@ -300,7 +300,20 @@ def comparison_page(db, state, start):
             break
         rows.append(row)
     end = start + len(rows)
-    return dict(comparison_offset=start, next_comparison_offset=end if end < len(entries) else None,
+    extra = {}
+    if compact:
+        # Share only identical descriptive fields on this page. Never infer a
+        # missing field, normalize units or detach a value from its provenance.
+        shared = {}
+        if len(rows) > 1:
+            for key in ('metric', 'unit', 'condition', 'subject', 'context', 'setting', 'analyte', 'matrix',
+                        'method', 'concentration', 'control', 'limit_definition', 'statistic', 'error_type',
+                        'replicate_type', 'not_recorded'):
+                if key in rows[0] and all(key in r and r[key] == rows[0][key] for r in rows[1:]):
+                    shared[key] = rows[0][key]
+        extra['comparison_common'] = shared
+        rows = [{k: value for k, value in row.items() if k not in shared} for row in rows]
+    return dict(comparison_offset=start, next_comparison_offset=end if end < len(entries) else None, **extra,
                 comparison_rows=rows, evidence_total=len(entries), matrix_total=view['matrix_total'],
                 needs_recheck_total=len(excluded), reported_field_counts=view['reported_field_counts'],
                 bound_by_origin=view['bound_by_origin'], opposing_records=view['opposing_records'],
@@ -521,6 +534,56 @@ def progress(state):
                 **{k: [brief(x) for x in state[k][-3:]] for k in ('next_checks', 'blockers', 'conflicts')})
 
 
+def version_changes(before, after, start):
+    """Adjacent snapshots only. Keep the page small even for a long quote or draft."""
+    if type(start) is not int or start < 0:
+        raise ValueError('change_offset 须为非负整数。')
+    changes = []
+    prior, current = opposing_ids(before), opposing_ids(after)
+    for eid in sorted(prior ^ current):
+        changes.append(dict(field='opposing', id=eid, before=eid in prior, after=eid in current))
+    for field in ('requirements', 'candidates', 'evidence'):
+        old, new = ({r['id']: r for r in state[field]} for state in (before, after))
+        for key in dict.fromkeys([*old, *new]):
+            if old.get(key) == new.get(key):
+                continue
+            action = 'add' if key not in old else 'delete' if key not in new else 'update'
+            change = dict(field=field, id=key, action=action)
+            for side, table in [('before', old), ('after', new)]:
+                if key in table:
+                    row = table[key]
+                    change[side] = {k: row[k] for k in ('observation_id', 'study_role') if k in row} if field == 'evidence' else row
+            changes.append(change)
+    def keyed(rows):
+        return {json.dumps(r, ensure_ascii=False, sort_keys=True): r for r in rows}
+
+    for field in ('conflicts', 'investigated', 'blockers', 'next_checks'):
+        old, new = keyed(before[field]), keyed(after[field])
+        changes.extend(dict(field=field, before=v) for k, v in old.items() if k not in new)
+        changes.extend(dict(field=field, after=v) for k, v in new.items() if k not in old)
+    for field in ('answer_status', 'draft_answer'):
+        if before[field] != after[field]:
+            changes.append(dict(field=field, before=before[field], after=after[field]))
+    if start > len(changes):
+        raise ValueError('change_offset 超出变更范围。')
+    page = []
+    size = 0
+    for index, row in enumerate(changes[start:start+15], start):
+        length = len(json.dumps(row, ensure_ascii=False).encode('utf8'))
+        if length > 12000:
+            row = dict(field=row['field'], omitted=True, change_index=index,
+                       **{k: row[k] for k in ('action', 'id') if k in row and len(row[k]) < 100})
+            length = len(json.dumps(row, ensure_ascii=False).encode('utf8'))
+        if size + length > 24000:
+            break
+        page.append(row)
+        size += length
+    end = start + len(page)
+    return dict(changes=page, change_offset=start, change_total=len(changes),
+                next_change_offset=end if end < len(changes) else None,
+                scope='仅列相邻版本净变化，忽略排序。证据只列索引；原文及 omitted 项须回读对应版本。此页不能确认单版或授权提交。')
+
+
 def state_view(state, args):
     if 'evidence_id' in args:
         item = next((e for e in state['evidence'] if e['id'] == args['evidence_id']), None)
@@ -649,16 +712,19 @@ def review_packet(db, state, args):
                   inferred_measurements=check['inferred_measurements'], unbound_without_reason=check['unbound_without_reason'])
     if len(json.dumps(packet, ensure_ascii=False)) > 16000:
         raise ValueError('复查材料超过 16000 字符，未截断证据或请求模型。请分题复核。')
-    inserted = db.execute('INSERT OR IGNORE INTO review_requests VALUES (?,?)',
-                          (args['request_id'], args['version']))
-    if inserted.rowcount and args.get('deep'):
+    # Explicit resume must never open a new request, even when the old ID has no journal.
+    created = False
+    if not args.get('resume_only'):
+        created = db.execute('INSERT OR IGNORE INTO review_requests VALUES (?,?)',
+                             (args['request_id'], args['version'])).rowcount == 1
+    if created and args.get('deep'):
         # Persist the initial answer in the request transaction. A process may
         # exit after accepting the command but before reserving its first call.
         initial = dict(calls=0, candidates=candidates, done=False, rounds=[],
                        question_sha256=hashlib.sha256(args['question'].encode('utf8')).hexdigest())
         db.execute('INSERT INTO review_journal(request_id,version,state) VALUES (?,?,?)',
                    (args['request_id'], args['version'], json.dumps(initial, ensure_ascii=False)))
-    if not inserted.rowcount:
+    if not created:
         saved = db.execute('SELECT state FROM review_journal WHERE request_id=? AND version=?',
                            (args['request_id'], args['version'])).fetchone()
         if saved:
@@ -913,8 +979,12 @@ def process(db, op, args, question=None, prompt=None):
         row = db.execute('SELECT state FROM review_journal WHERE request_id=? AND version=?', (rid, target)).fetchone()
         return dict(state=json.loads(row['state']) if row else None)
     if op == 'recall':
-        if 'comparison_offset' in args and set(args) != {'version', 'comparison_offset'}:
-            raise ValueError('比较分页仅可配固定 version 和 comparison_offset。')
+        if 'change_offset' in args and set(args) != {'version', 'change_offset'}:
+            raise ValueError('变更分页仅可配固定 version 和 change_offset。')
+        if {'comparison_offset', 'comparison_compact'} & args.keys() and (
+                set(args) - {'comparison_compact'} != {'version', 'comparison_offset'}
+                or type(args.get('comparison_compact', False)) is not bool):
+            raise ValueError('比较分页须配固定 version、comparison_offset 和可选布尔值 comparison_compact。')
         if {'unlinked_after', 'observation_id', 'prompt_id', 'offset', 'length'} & args.keys():
             return read_subset(db, args)
         if (args and 'version' not in args or 'part_size' in args and 'part' not in args
@@ -935,9 +1005,15 @@ def process(db, op, args, question=None, prompt=None):
         if op == 'review':
             return review_packet(db, snapshot, args)
         current = db.execute('SELECT MAX(version) FROM versions').fetchone()[0]
+        if 'change_offset' in args:
+            prior = db.execute('SELECT state FROM versions WHERE version=?', (target - 1,)).fetchone()
+            if not prior:
+                raise ValueError('当前会话没有相邻前一版，请从版本 2 开始。')
+            return dict(previous_version=target-1, snapshot_version=target, current_version=current,
+                        **version_changes(json.loads(prior[0]), snapshot, args['change_offset']))
         if 'comparison_offset' in args:
             return dict(snapshot_version=target, current_version=current,
-                        **comparison_page(db, snapshot, args['comparison_offset']))
+                        **comparison_page(db, snapshot, args['comparison_offset'], compact=args.get('comparison_compact', False)))
         return dict(snapshot_version=target, current_version=current, **state_view(snapshot, args))
     last = db.execute('SELECT version,state FROM versions ORDER BY version DESC LIMIT 1').fetchone()
     version, state = (last[0], json.loads(last[1])) if last else (0, None)

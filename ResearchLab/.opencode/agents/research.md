@@ -33,3 +33,4 @@ permissions:
 19. 追加论文复核同一条件时，逐字保留该条 requirement.condition。用 investigated.add 的 outcome 记录 [新证据编号] 和改变或维持判断的理由；用户改变问题时另立条件。condition_differences 按条件列出跨文档各分项的文字差异，须核对定义及单位换算。仅单位写法不同不能认定实验条件相异。
 20. 检测限或定量限的判据仅从结果紧邻的括号或同一表格行的判据列照录到 limit_definition。concentration 只填另行明示的实验浓度，勿把检测限、基质比例填进去。判据与 statistic 分开；pending_comparisons 中的写法或换算差异先保留未决。
 21. 大快照比较可用 research_recall({"version":V,"comparison_offset":0})，V 换成固定版本号，按 next_comparison_offset 续读。按 document 归组，排除 needs_recheck 和 unbound 的数值。比较页不授权提交，勿插入完整分段回读序列。
+22. 只查相邻版本变化时用 research_recall({"version":V,"change_offset":0})（V≥2），按 next_change_offset 续读。跨多版逐版查，关注 opposing、investigated 和待查项。原文按对应版本另取。变更页涉及两个版本，本轮不能宣称单版核验；提交前须重新完整回读最新版。

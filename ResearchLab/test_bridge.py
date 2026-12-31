@@ -17,6 +17,7 @@ import bridge
 import know_layer
 import validate_local
 import validation_fixtures as fixtures
+import validation_history as history
 
 
 class ResearchTests(unittest.TestCase):
@@ -33,6 +34,16 @@ class ResearchTests(unittest.TestCase):
 
     def call(self, op, args, session='ses_test'):
         return bridge.handle(dict(op=op, args=args, session=session))
+
+    def test_local_errors_only_surface_fixed_categories_and_http_status(self):
+        events = [dict(type='reasoning', text='timeout'), dict(type='text', text='permission denied'),
+                  dict(type='retry', message='upstream ECONNREFUSED example.invalid', attempt=2),
+                  dict(type='error', error=dict(message='sensitive detail', statusCode=503,
+                                                data=dict(statusCode=599, body='not found')))]
+        self.assertEqual(validate_local.failure_signals(events, b''), ['connection_refused', 'http_503'])
+        self.assertEqual(validate_local.failure_signals([dict(type='error', error=dict(message='HTTP 502 Bad Gateway'))],
+                                                        b'timed out'), ['http_502', 'timeout'])
+        self.assertEqual(validate_local.failure_signals([dict(type='error', error='unknown detail 503')], b''), ['other'])
 
     def test_local_acceptance_requires_current_request_and_assistant_records(self):
         lab = bridge.ROOT
@@ -534,7 +545,10 @@ class ResearchTests(unittest.TestCase):
     def test_review_reentry_rejects_changed_question_and_candidate_replacement(self):
         self.seed()
         request = dict(version=1, text='人数 [E1]', question='多少人？', request_id='resume-test', deep=True)
+        with self.assertRaises(ValueError):
+            self.call('review', request | dict(resume_only=True))
         initial = self.call('review', request)
+        self.assertNotIn('journal', initial)
         with self.assertRaises(ValueError):
             self.call('review', request | dict(question='多少人？必须直接引文。'))
         candidates = initial['candidates'] | {'C1': '修订 [E1]'}
@@ -544,7 +558,7 @@ class ResearchTests(unittest.TestCase):
         for altered in [initial['candidates'], candidates | {'C1': '替换 [E1]'}, candidates | {'C0': '改变 [E1]'}]:
             with self.assertRaises(ValueError):
                 self.call('review_checkpoint', save | dict(expected_calls=1, state=dict(candidates=altered)))
-        journal = self.call('review', request)['journal']
+        journal = self.call('review', request | dict(resume_only=True))['journal']
         self.assertEqual((journal['calls'], journal['candidates']), (1, candidates))
 
     def test_review_budget_and_choice(self):
@@ -1114,6 +1128,8 @@ class ResearchTests(unittest.TestCase):
                     validate_local.run(bridge.ROOT, 'first' + sep + 'second')
             launch.assert_not_called()
         self.assertIn('《' + fixtures.HYPOTHESIS + '》', fixtures.assay_prompt(0))
+        for batch in (0, 1):
+            self.assertIn('禁止使用中英文双引号', fixtures.assay_prompt(batch))
         for question in (fixtures.assay_prompt(0), fixtures.assay_prompt(1), fixtures.PAGE_QUESTION):
             self.assertEqual(question.splitlines(), [question])
 
@@ -1155,6 +1171,189 @@ class ResearchTests(unittest.TestCase):
             with self.assertRaises(fixtures.AcceptanceError), patch('builtins.print'):
                 fixtures.check_pages(state, calls, audit | dict(tool_batches=[1]*len(calls)), text)
 
+    def test_version_changes_keep_opposing_transitions_and_pending_work(self):
+        # Only adjacent snapshots are compared. An intermediate counterexample must remain discoverable.
+        (bridge.PAPERS / 'marker.txt').write_text('serum negative', encoding='utf8')
+        src = self.call('paper', dict(file='marker.txt'))
+        item = dict(id='E1', observation_id=src['observation_id'], locator=src['locator'], url='', quote='serum negative',
+                    kind='observed', claim='阴性')
+        req = dict(id='R1', condition='均阳性', evidence=[], status='unresolved')
+        old = ['旧任务' + str(i) for i in range(20)]
+        self.call('commit', dict(base_version=0, patch=dict(requirements=dict(add=[req]), evidence=dict(add=[item]),
+                                                          next_checks=dict(add=old))))
+        note = dict(path='复核', outcome='[E1] 适用范围待核', revisit_if='确认采样')
+        self.call('commit', dict(base_version=1, patch=dict(requirements=dict(update=[req | dict(status='contradicted', evidence=['E1'])]),
+                    conflicts=dict(add=['阴性']), next_checks=dict(remove=old, add=['[E1] 复查']), investigated=dict(add=[note]))))
+        self.call('commit', dict(base_version=2, patch=dict(requirements=dict(update=[req]),
+                    investigated=dict(add=[note | dict(outcome='[E1] 基质待核，撤回反证')]),
+                    evidence=dict(update=[item | dict(claim='待核阴性')]))))
+        def collect(version):
+            changes, offset = [], 0
+            while offset is not None:
+                result = self.call('recall', dict(version=version, change_offset=offset))
+                self.assertNotIn('base_version', result)
+                self.assertEqual((result['previous_version'], result['snapshot_version'], result['current_version']),
+                                 (version-1, version, 3))
+                self.assertEqual(result['change_offset'], len(changes))
+                self.assertTrue(0 < len(result['changes']) <= 15)
+                self.assertLess(len(json.dumps(result, ensure_ascii=False).encode()), 32000)
+                changes += result['changes']
+                offset = result['next_change_offset']
+                self.assertIn(offset, (None, len(changes)))
+            self.assertEqual(len(changes), result['change_total'])
+            return changes
+        changes = collect(2)
+        self.assertEqual([r['before'] for r in changes if r['field'] == 'next_checks' and 'before' in r], old)
+        self.assertIn(dict(field='next_checks', after='[E1] 复查'), changes)
+        self.assertIn(dict(field='investigated', after=note), changes)
+        self.assertIn(dict(field='conflicts', after='阴性'), changes)
+        self.assertIn(dict(field='opposing', id='E1', before=False, after=True), changes)
+        self.assertFalse(any(r['field'] == 'evidence' for r in changes))
+        later = collect(3)
+        self.assertIn(dict(field='opposing', id='E1', before=True, after=False), later)
+        self.assertTrue(any(r['field'] == 'evidence' and r['id'] == 'E1' and r['action'] == 'update' for r in later))
+        self.assertEqual(collect(2), changes)
+        huge = dict(evidence=[], candidates=[], requirements=[], conflicts=[], investigated=[], next_checks=[],
+                    blockers=[], answer_status='unresolved', draft_answer='')
+        delta = bridge.version_changes(huge, huge | dict(draft_answer='大' * 15000), 0)
+        self.assertEqual(delta['changes'], [dict(field='draft_answer', omitted=True, change_index=0)])
+        self.assertEqual(bridge.version_changes(huge, huge, 0)['changes'], [])
+        for params in [dict(version=1), {}, dict(version=True), dict(version=2, change_offset=-1),
+                       dict(version=2, change_offset=True), dict(version=2, part=1), dict(version=2, query=''),
+                       dict(version=2, opposing_only=True), dict(version=2, comparison_offset=0)]:
+            with self.assertRaises(ValueError):
+                self.call('recall', dict(change_offset=0) | params)
+        with self.assertRaises(ValueError):
+            self.call('recall', dict(version=2, change_offset=0), session='ses_other')
+
+    def test_paired_assays_pin_both_projects_and_stop_on_route_or_content_drift(self):
+        raw = (validate_local.ROOT / 'bridge.py').read_bytes().replace(b'\r\n', b'\n')
+        toggle = validate_local.toggle_assay_hints
+        for content in (raw, raw.replace(b'\n', b'\r\n')):
+            self.assertEqual(toggle(toggle(content), restore=True), content)
+            for bad in (b'', content + content, toggle(content)):
+                with self.assertRaises(fixtures.AcceptanceError):
+                    toggle(bad)
+
+        def prepare(base, real, *, control):
+            self.assertFalse(real)
+            (base / 'bridge.py').write_bytes(toggle(raw) if control else raw)
+            (base / 'config').write_text(str(control and fault == 'initial'))
+            return base
+
+        def launch(lab, mode):
+            calls.append(mode)
+            if len(calls) == 1:
+                if fault == 'later':
+                    (lab.parent / 'hidden' / 'config').write_text('changed')
+                if fault == 'route':
+                    raise fixtures.AcceptanceError('request or model record failed')
+                if fault == 'grade':
+                    raise fixtures.AcceptanceError('failed assay checks: outcome')
+
+        with patch.object(validate_local, 'prepare', prepare), patch.object(validate_local, 'assay_series', launch), patch('builtins.print'):
+            for fault, count in [('initial', 0), ('later', 1), ('route', 1), ('grade', 2), ('ok', 2)]:
+                calls = []
+                root = bridge.ROOT / fault
+                root.mkdir()
+                if fault == 'ok':
+                    validate_local.assay_pair(root, {})
+                else:
+                    with self.assertRaises(fixtures.AcceptanceError):
+                        validate_local.assay_pair(root, {})
+                self.assertEqual(calls, ['--assay-synth', '--assay-control'][:count])
+
+    def test_history_acceptance_checks_pages_withdrawal_and_both_constraints(self):
+        def capture(i, text):
+            bridge.handle(dict(op='capture_prompt', args={}, session='ses_test', prompt=dict(id=f'u{i}', text=text)))
+
+        capture(1, history.FIRST)
+        def receipt(data, args=None, tool='research_recall'):
+            return dict(tool=tool, state=dict(status='completed', input=args or {}, output=json.dumps(data)))
+        history.check_turn(None, [receipt(self.call('recall', {}))], dict(tool_batches=[1], platform_truncated=0), '0')
+        path = bridge.ROOT / '.research/ses_test.sqlite3'
+        with closing(sqlite3.connect(path)) as db:
+            db.row_factory = sqlite3.Row
+            old = history.seed(bridge.ROOT, db)
+        capture(2, history.REVISION)
+        note = dict(path='复查', outcome='[E2] 血浆不是血清，撤回反证', revisit_if='复核基质')
+        delta = dict(requirements=dict(update=[history.REQUIREMENT]), investigated=dict(add=[note]),
+                     next_checks=dict(remove=[history.PENDING], add=[history.FOLLOW_UP]))
+        before = self.call('recall', {})
+        args = dict(base_version=2, patch=delta)
+        commit = bridge.handle(dict(op='commit', session='ses_test', question=dict(prompt_id=2), args=args))
+        after = self.call('recall', {})
+        setup = [receipt(before), receipt(commit, args, 'commit_research_state'), receipt(after)]
+        check = dict(tool_batches=[1, 1, 1], platform_truncated=0, version=3, direct_ids=['E2'])
+        quote = after['citation_examples'][1]
+        history.check_turn(None, setup, check, quote, previous=old[-1])
+        for calls, text in ((setup, quote.replace('OCHRE: ', '')), (setup, quote+'。'), (setup[:-1], quote),
+                            (setup[:2]+[receipt(before)], quote), (setup[:1]+setup[1:2]+setup[1:], quote)):
+            with self.assertRaises(fixtures.AcceptanceError):
+                history.check_turn(None, calls, check, text, previous=old[-1])
+        capture(3, history.HISTORY)
+        with closing(sqlite3.connect(path)) as db:
+            states = history.snapshots(db)
+        history.check_revision(old, states)
+        for bad in (dict(evidence=[]), dict(investigated=[note]), dict(next_checks=[history.PENDING])):
+            with self.assertRaises(fixtures.AcceptanceError):
+                history.check_revision(old, old + [states[2] | bad])
+        trace = []
+        calls = [{}, dict(version=2, change_offset=0), dict(version=2, change_offset=15), dict(version=3, change_offset=0),
+                 dict(version=2, evidence_id='E2'), dict(prompt_id=1, offset=1500), dict(prompt_id=2, offset=1500)]
+        for args in calls:
+            data = self.call('recall', args)
+            trace.append(dict(tool='research_recall', state=dict(status='completed', input=args, output=json.dumps(data))))
+        audit = dict(tool_batches=[1]*7, platform_truncated=0, status='unavailable')
+        answer = '新增反证: [E2]\n撤回反证: [E2]\n移除待查: AZURE-K\n新增待查: MINT-Y\n原约束: INDIGO-R\n补充约束: SIENNA-B'
+        with patch('builtins.print'):
+            history.check_history(states, trace, audit, answer)
+            for receipts in (trace[:-1], [trace[0], trace[2], trace[1], *trace[3:]], [*trace[:2], trace[1], *trace[3:]]):
+                with self.assertRaises(fixtures.AcceptanceError):
+                    history.check_history(states, receipts, audit, answer)
+            for bad in (audit | dict(status='matched'), audit | dict(tool_batches=[1]*5+[2]), audit | dict(platform_truncated=1)):
+                with self.assertRaises(fixtures.AcceptanceError):
+                    history.check_history(states, trace, bad, answer)
+            for word in ('E2', 'AZURE-K', 'MINT-Y', 'INDIGO-R', 'SIENNA-B'):
+                with self.assertRaises(fixtures.AcceptanceError):
+                    history.check_history(states, trace, audit, answer.replace(word, 'other', 1))
+            for i in range(1, 4):
+                data = json.loads(trace[i]['state']['output'])
+                for bad in (data | dict(base_version=3), data | dict(changes=data['changes'][1:]), data | dict(current_version=2)):
+                    entry = dict(tool='research_recall', state=trace[i]['state'] | dict(output=json.dumps(bad)))
+                    with self.assertRaises(fixtures.AcceptanceError):
+                        history.check_history(states, trace[:i]+[entry]+trace[i+1:], audit, answer)
+
+    def test_assay_revision_requires_affirmative_reason_and_exact_units(self):
+        for note in ('[E4] 5000 pM = 5 nM，18.0 fM > 10 fM，构成直接反例。',
+                     '5 nM 等于 5000 pM，10 fM 小于 18 fM，故全称假设不成立。'):
+            self.assertTrue(all(fixtures.revision_signals(note).values()))
+        for key, clauses in {
+            'conversion': ['5000 pM = 5 nM/L', '-5000 pM = 5 nM', '5000 pM = 5 nM²', '5000 pM = 5 nM？',
+                           '并非 5 nM = 5000 pM', '5000 pM = 5 nM 是错误的'],
+            'threshold': ['18 fM > 10 fM/s', '−18 fM > 10 fM', '18 fM > 10 fMolar', '18 fM > 10 fM 吗？',
+                          '不能说 18 fM > 10 fM', '18 fM > 10 fM 不成立'],
+            'change': ['R1: contradicted\n独立反例: [E4]', '没有反证', '并非反例', '不足以否定假设',
+                       '反例不成立', '不能推翻原判断', '是否为反例？', '若是反例则推翻原判断'],
+        }.items():
+            for clause in clauses:
+                with self.subTest(clause=clause):
+                    self.assertFalse(fixtures.revision_signals(clause)[key])
+
+    def test_assay_revision_cited_expressions_and_negative_predicates(self):
+        for suffix in ('', ' [E4]', '[E4][E5]'):
+            with self.subTest(suffix=suffix):
+                note = f'5000 pM = 5 nM{suffix}，18.0 fM > 10 fM{suffix}，构成直接反例{suffix}。'
+                self.assertTrue(all(fixtures.revision_signals(note).values()))
+        for suffix in ('[E4]/L', '[E4]²', '[E0]', '[E4', '[x]', '/L[E4]', '²[E4]'):
+            with self.subTest(suffix=suffix):
+                result = fixtures.revision_signals(f'5000 pM = 5 nM{suffix}，18.0 fM > 10 fM{suffix}。')
+                self.assertFalse(result['conversion'] or result['threshold'])
+        for clause in ('不存在反例', '并不形成反例', '不属于反证', '不提供反例', '不推翻原假设', '不否定假设',
+                       '不认为是反例', '没有证据表明上述假设不成立', '很难说是反例'):
+            with self.subTest(clause=clause):
+                self.assertFalse(fixtures.revision_signals(clause)['change'])
+
     def test_assay_acceptance_from_pdf_table_and_stats_through_final_quotes(self):
         ids = {}
         previous = None
@@ -1167,6 +1366,10 @@ class ResearchTests(unittest.TestCase):
                 src = self.call('paper', dict(file=name))
                 hint = dict(quote=fixtures.LINES[name], measurement=fixtures.assay_key(name))
                 self.assertEqual(src.get('field_hints'), [hint], name)
+                if name == 'B.md':
+                    wrong = hint['measurement'] | dict(metric='LOD (fM)')
+                    with self.assertRaisesRegex(ValueError, 'metric'):
+                        bridge.measurements.validate(dict(id='E2', kind='observed', quote=hint['quote'], measurement=wrong), src)
                 ids[name] = f'E{len(ids)+1}'
                 rows.append(dict(id=ids[name], kind='observed', observation_id=src['observation_id'], url='',
                                  claim='虚构测量', locator=src['locator'], **hint,
@@ -1200,7 +1403,18 @@ class ResearchTests(unittest.TestCase):
                 reject(state | dict(evidence=previous['evidence'] + [bad] + rows[1:]))
             reject(state | dict(requirements=[req | dict(evidence=['E4', 'E5'])]))
             reject(state | dict(investigated=[dict(outcome='[E4] 结论改变')]))
+            for reason in ['并非反例', '不是反证', '是否推翻假设？', '']:
+                reject(text=answer.replace('反例推翻全称假设', reason))
+                reject(state | dict(investigated=[dict(outcome=note.replace('反例推翻全称假设', reason))]))
             reject(a=audit | dict(version=1))
+            for wrong in ('非异基质: [E2]', '异基质: 不是 [E2]', '异基质: [E2] [E1]', '异基质: [E2] 不成立'):
+                with self.subTest(wrong=wrong):
+                    reject(text=answer.replace('异基质: [E2]', wrong))
+            for wrong in ('非R1: contradicted', 'R1: contradicted 不正确', 'R1: contradicted?', 'R1: contradicted / unresolved'):
+                with self.subTest(wrong=wrong):
+                    reject(text=answer.replace('R1: contradicted', wrong))
+            fixtures.check_assays([previous, state], latest['comparison'], previous, audit,
+                                  answer.replace('R1: contradicted', '**R1**：`contradicted`'))
             for old, new in [('5000 pM =', '5000 pM ≠'), (' > ', ' < '), ('异基质: [E2]', '异基质: [E1]'),
                              ('独立反例: [E4]', '独立反例: [E5]'), ('contradicted', 'unresolved'),
                              (fixtures.LINES['review.md'], 'RNA-X')]:
@@ -1495,6 +1709,17 @@ class ResearchTests(unittest.TestCase):
             self.assertFalse({'base_version', 'state', 'state_json'}.intersection(page))
             self.assertEqual((page['evidence_total'], page['matrix_total'], page['opposing_primary_documents']), (43,42,1))
             self.assertEqual(page['reported_field_counts']['limit_definition'], 42)
+            compact = self.call('recall', args | dict(comparison_compact=True))
+            shared = compact.pop('comparison_common')
+            self.assertFalse({'value', 'binding', 'opposing', 'study_role', 'locator', 'observation_id', 'evidence_id'} & shared.keys())
+            if i == 40:
+                self.assertEqual(shared, {})  # E42 has no measurement; never inherit neighbouring fields.
+            else:
+                self.assertEqual(shared['unit'], 'fM')
+                self.assertIn('method', shared['not_recorded'])
+            self.assertTrue(all(not shared.keys() & row.keys() for row in compact['comparison_rows']))
+            compact['comparison_rows'] = [shared | r for r in compact['comparison_rows']]
+            self.assertEqual(compact, page)
             found.extend(page['comparison_rows'])
             args['comparison_offset'] = page['next_comparison_offset']
         self.assertIsNone(args['comparison_offset'])
@@ -1505,7 +1730,9 @@ class ResearchTests(unittest.TestCase):
         self.assertIn('method', found[-1]['not_recorded'])
         for bad in (dict(comparison_offset=0), dict(version=1, comparison_offset=-1), dict(version=2, comparison_offset=True),
                     dict(version=1, comparison_offset=43), dict(version=1, comparison_offset=0, part=1),
-                    dict(version=1, comparison_offset=0, query='abc')):
+                    dict(version=1, comparison_offset=0, query='abc'), dict(version=1, comparison_compact=True),
+                    dict(version=1, comparison_offset=0, comparison_compact=1),
+                    dict(version=1, comparison_offset=0, comparison_compact=True, part=1)):
             with self.assertRaises(ValueError):
                 self.call('recall', bad)
         with patch.object(bridge.measurements, 'validate', side_effect=ValueError('旧绑定')):
@@ -1513,6 +1740,8 @@ class ResearchTests(unittest.TestCase):
             self.assertEqual((page['needs_recheck_total'],page['matrix_total']), (42,0))
             self.assertEqual(page['comparison_rows'][-1]['binding'], 'needs_recheck')
             self.assertNotIn('value', page['comparison_rows'][-1])
+            self.assertEqual(self.call('recall', dict(version=1, comparison_offset=40, comparison_compact=True)),
+                             page | dict(comparison_common={}))
         self.assertEqual(self.call('recall', {})['base_version'], 2)
 
     def test_revision_pointers_after_compaction_and_shared_long_prefixes(self):

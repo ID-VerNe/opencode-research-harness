@@ -15,7 +15,7 @@ SCHEMA = dict(type='object', additionalProperties=False,
               required=['condition', 'metric', 'value', 'unit', 'origin'],
               properties={k: dict(type='string', minLength=1, maxLength=100) for k in FIELDS} | {
                   'table_header': dict(type='string', minLength=1, maxLength=300,
-                                       description='同一来源中含竖线的完整表头。quote 只复制整条数据行；condition 照录一个条件单元格，metric 填列名，unit 单独填写。'),
+                                       description='同一来源中含竖线的完整表头。quote 只复制整条数据行；condition 照录一个条件单元格，metric 只填指标名，不含括号里的单位，unit 单独填写。'),
                   'origin': dict(enum=['reported', 'calculated_percent', 'inferred'], type='string'),
                   'statistic': dict(enum=['mean', 'median', 'IQR', 'p_value', 'HR', 'OR', 'RR', 'AUC', 'R2', 'r'], type='string'),
                   'error_type': dict(enum=['SD', 'SE', 'unknown'], type='string'),
@@ -63,6 +63,7 @@ UNIT_TOKENS = (r'%|％|a\.u\.|ppm|ppb|ppt|mmHg|mg/dL|IU/[mµμu]?L|U/L|tok/s|FLO
                r'cm(?:⁻¹|\^-1)|min\b|h\b|K\b|°C|℃|days?\b|weeks?\b|months?\b|years?\b')
 QUANTITY = re.compile(rf'({NUM})\s*(%|％|[fpnuµμmkM]?(?:mol|g|L|M|m|s|Hz|W)(?:/[mµμu]?L)?)(?![a-zA-Z/])')
 LIMIT = re.compile(r'\bLO[DQ]\b|\b(?:detection|quantification) limit\b|\blimit of (?:detection|quantification)\b|检[测出]限|定量限', re.I)
+TABLE_LABEL = re.compile(r'(LOD|LOQ|RSD|Recovery)\s*\(([^()]+)\)')
 CONCENTRATION = re.compile(rf'({NUM})\s*([fpnuµμmkM]?(?:M|(?:mol|g)/[mµμu]?L)|[%％])')
 CRITERION = re.compile(r'(?:(?:S/N|SNR)\s*=\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*σ\s*/\s*slope)', re.I)
 CRITERION_COLUMNS = ('criterion', '判据', '检测限判据', '定量限判据')
@@ -353,7 +354,7 @@ def field_hints(source):
                 continue
             analyte = cells[analytes[0]]
             for col, cell in zip(columns, cells):
-                label = re.fullmatch(r'(LOD|LOQ|RSD|Recovery)\s*\(([^()]+)\)', col)
+                label = TABLE_LABEL.fullmatch(col)
                 if label and re.fullmatch(NUM, cell):
                     fields = table_conditions(names, cells, label[1])
                     offer(line, table_header=header, condition=analyte, analyte=analyte,
@@ -403,6 +404,9 @@ def validate(row, source):
     if table_mode:
         headers, row_cells, col = match_table_cell(source, row['quote'], m['table_header'], m['metric'])
         header_cell, target_cell = headers[col], row_cells[col]
+        label = TABLE_LABEL.fullmatch(header_cell)
+        if label and header_has_unit(header_cell, m['unit']) and m['metric'] != label[1]:
+            raise ValueError(f'measurement.metric 只填指标名 {label[1]}，括号内单位单独填入 unit；保留完整 table_header。')
         if m['unit'] == 'dimensionless' and re.search(rf'(?:^|[\s(\[/,])(?:{UNIT_TOKENS})(?=$|[\s)\]])', header_cell):
             raise ValueError('表头已有物理单位或百分号，不可填写 dimensionless。')
         if re.search(rf'[\(\[]\s*(?:{UNIT_TOKENS})\s*[\)\]]', header_cell) and not header_has_unit(header_cell, m['unit']):

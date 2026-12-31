@@ -300,6 +300,8 @@ test('a large state needs a latest index and one complete ordered series before 
   assert.deepEqual(page.comparison_rows, [])
   assert.equal(page.next_comparison_offset, null)
   assert.equal(page.base_version, undefined)
+  const compactPage = await run('research_recall', { version: 1, comparison_offset: 0, comparison_compact: true }, id)
+  assert.deepEqual(compactPage, { ...page, comparison_common: {} })
   const after = { base_version: 1, patch: { next_checks: { add: ['最后一项'] } } }
   const truncated = step(b)
   truncated.content[0].state.content[0].text = '{'
@@ -308,7 +310,8 @@ test('a large state needs a latest index and one complete ordered series before 
   const platformCut = step(b)
   platformCut.content[0].state.metadata = { truncated: true }
   const unrelated = step({ ...b, state_json: 'x'.repeat([...b.state_json].length) })
-  for (const history of [[index], [step(page)], [index, step(a), step(page), step(b), step(c)],
+  for (const history of [[index], [step(page)], [step(compactPage)], [index, step(a), step(compactPage), step(b), step(c)],
+    [index, step(a), step(page), step(b), step(c)],
     [step(a), step(b), step(c)], [index, step(a), step(c)],
     [index, step(a), flagged, step(c)], [index, step(a), platformCut, step(c)], [index, step(a), unrelated, step(c)],
     [index, step({ snapshot_version: 1, matches: [{ id: 'E1' }] })],
@@ -346,6 +349,41 @@ test('a large state needs a latest index and one complete ordered series before 
   assert.equal(retry.read_budget.estimated_calls, 3)
   transcripts.get(id).push(step(retry), step(a), step(b), step(c))
   assert.equal((await run('commit_research_state', after, id)).committed, true)
+  const delta = await run('research_recall', { version: 2, change_offset: 0 }, id)
+  assert.deepEqual(delta.changes, [{ field: 'next_checks', after: '最后一项' }])
+  assert.equal(delta.previous_version, 1)
+  assert.equal(delta.base_version, undefined)
+  const next = step(await run('research_recall', {}, id))
+  const pages = []
+  for (let part = 1; part <= a.parts; part++) {
+    pages.push(step(await run('research_recall', { version: 2, part, part_size: 6000 }, id)))
+  }
+  for (const history of [[step(delta)], [next, pages[0], step(delta), ...pages.slice(1)]]) {
+    transcripts.set(id, [prompt, ...history])
+    assert.equal((await run('commit_research_state', { ...after, base_version: 2 }, id)).committed, false)
+  }
+  const end = [
+    { type: 'assistant', agent: 'research', model, finish: 'stop', content: [{ type: 'text', text: '已对照两个版本。' }] },
+    { type: 'user', text: '[research-check]' },
+  ]
+  for (const history of [[next, ...pages, step(delta)], [step(delta), next, ...pages]]) {
+    transcripts.set(id, [prompt, ...history, ...end])
+    assert.equal((await run('research_recall', { check_last_answer: true }, id)).last_answer_check.status, 'unavailable')
+  }
+  // A later commit and its own full read-back start an independent verification boundary.
+  transcripts.set(id, [prompt, step(delta), next, ...pages])
+  const saved = await run('commit_research_state', { base_version: 2, patch: { next_checks: { add: ['再核对'] } } }, id)
+  assert.equal(saved.committed, true, saved.error)
+  const committed = step(saved)
+  committed.content[0].name = 'commit_research_state'
+  transcripts.get(id).push(committed)
+  const final = await run('research_recall', {}, id)
+  transcripts.get(id).push(step(final))
+  for (let part = 1; part <= final.parts; part++) {
+    transcripts.get(id).push(step(await run('research_recall', { version: 3, part }, id)))
+  }
+  transcripts.get(id).push(...end)
+  assert.equal((await run('research_recall', { check_last_answer: true }, id)).last_answer_check.checked_version, 3)
 })
 
 test('use measured input including cache, clear it on compaction and recover the current constraint', async () => {
@@ -414,6 +452,22 @@ test('a killed review process resumes the same command with its existing candida
     child.send({ history, sessionID: id, model, mode })
   })
   assert.deepEqual(await launch('interrupt'), { reserved: 3 })
+  const resume = { type: 'user', id: 'new-command', text: '[research-review-deep] 续跑 不联网，不提交。' }
+  const interrupted = { type: 'assistant', agent: 'research', model, content: [
+    { type: 'tool', name: 'research_recall', state: { status: 'error', input: { review_last_answer: true } } },
+  ] }
+  history.push(interrupted, { type: 'compaction', status: 'completed' }, resume)
+  assert.equal((await launch('resume')).calls, 0)
+  history.splice(-2, 1, { type: 'user', text: '另外的问题' })
+  assert.equal((await launch('resume')).calls, 0)
+  history.splice(-2, 1)
+  const original = history.at(-3)
+  original.id = 'missing-journal'
+  assert.equal((await launch('resume')).calls, 0)
+  original.id = 'original-command'
+  interrupted.content[0].state.status = 'completed'
+  assert.equal((await launch('resume')).calls, 0)
+  interrupted.content[0].state.status = 'error'
   const { report, calls } = await launch('resume')
   assert.equal(calls, 1)
   assert.equal(report.status, 'reviewed')
@@ -424,6 +478,7 @@ test('a killed review process resumes the same command with its existing candida
   assert.deepEqual(report.eligible_candidates, ['C1'])
   assert.deepEqual(report.candidate_audits.C0.interpretation.error_type_conflicts, ['E1'])
   assert.equal((await launch('resume')).calls, 0)
+  history.splice(-2)
   history.at(-1).id = 'separate-cancel-test'
   const cancelled = await launch('cancel')
   assert.equal(cancelled.calls, 1)

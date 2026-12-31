@@ -1,4 +1,4 @@
-# ResearchLab 交接记录 · 2026-12-30
+# ResearchLab 交接记录 · 2026-12-31
 
 ## 1. 任务目标与验收口径
 
@@ -8,7 +8,23 @@
 
 以下路径均相对工作区根目录。`Ichnia/`、`opencode/` 源码及 OpenCode 全局配置均未修改。
 
-### 最新增量（2026-12-30，接手基线 `a65ab2f`，本轮未提交、未推送）
+### 最新增量（2026-12-31，基线 `7787308`，未提交、未推送）
+
+接手时 HEAD、`origin/master` 和 GitHub `master` 一致，保留全部 12 个原有修改与 `.agents/`。本轮另修改 `ResearchLab/validate_local.py`，新增未跟踪 **`ResearchLab/validation_history.py`**，勿漏掉。当前模型验收已结束，无本轮残留进程。以下路径相对 `ResearchLab/`。
+
+- `validate_local.py`：`toggle_assay_hints`、`project_digest`、`assay_series`、`assay_pair` 固定两份隔离项目，只隐藏对照组的字段提示；`failure_signals` 输出脱敏的请求失败分类；加 `--assay-pair`、`--history-synth`。`validation_fixtures.py`：`revision_signals` 识别紧跟等式的编号，排除更多否定，`check_assays` 严格核对状态行和来源标签，输出逐项角色与字段诊断。新建脱敏 Issue #33、#34，换算仍归 #29。
+- `validation_history.py`：`seed` 导入两版虚构记录，`check_turn`、`check_revision`、`check_history`、`exercise` 验三次启动、撤回错误反证、历史证据及用户约束。`bridge.py` 的 `comparison_page`、`process` 和 `.opencode/plugins/ichnia.js` 的 `research_recall` 增加可选 `comparison_compact`，只合并本页共同字段，默认行为保持不变。`benchmark_local.py` 核对六页逐字段还原和回执大小。
+- `test_bridge.py`、`test_plugin.mjs` 增补上述回归。`README.md`、`VALIDATION.md`、根目录 `HANDOFF.md` 同步说明。其余继承的测量校验、智能体说明与复查续跑命令保留。上游目录、用户研究数据库和全局设置未改。
+
+### 历史增量（2026-12-30，接手基线 `7787308`，本轮未提交、未推送）
+
+接手时 `master` 与远端 `master` 一致，工作区干净。以下路径相对 `ResearchLab/`。保留本轮修改，旧交接中的 Git 状态只适用于各自当时。验收材料均为虚构数据，临时副本已移除，模型任务已结束。
+
+- `validation_fixtures.py`：`revision_signals` 分开核对等式、阈值和修订理由，排除复合单位、负数、否定、问句和孤立标签；`assay_prompt` 规定两个批次的引文及标签格式，`check_assays` 增补无正文诊断。`measurements.py`：`TABLE_LABEL` 供提示、`validate` 共用，已识别的指标列不允许将括号单位重复写入指标名。
+- `bridge.py`：`version_changes`、`process` 提供相邻快照的有界只读变化页，单列反证身份；`review_packet` 在 `resume_only` 时禁止新建请求。`.opencode/plugins/ichnia.js`：`readVersion` 隔离混版变更页；`repairProblem` 明确一次纠正时双引号边界；`interruptedReview`、`installReview` 仅在紧邻的中断复查中续用原命令 ID 和累计预算。`.opencode/commands/research-review-deep.md`、`.opencode/agents/research.md`：显式 `/research-review-deep 续跑` 和变更页用法。
+- `test_bridge.py`、`test_plugin.mjs`：补充正反例和中断恢复。`benchmark_local.py`：重组并核对两版快照，实测单页变化与全量读回开销。`README.md`、`VALIDATION.md` 及根目录 `HANDOFF.md` 同步边界、指纹和结果。新建脱敏 Issue #29、#30、#31、#32；双引号已有 #14。
+
+### 历史增量（接手基线 `a65ab2f`，已包含在 `7787308`）
 
 接手时 `master`、`origin/master` 和 GitHub 的 `master` 一致，工作区干净。以下相对 `ResearchLab/`；保留全部修改和未跟踪文件。最新结果优先看第 3 节开头与 [VALIDATION.md](ResearchLab/VALIDATION.md)，接续看第 4 节。
 
@@ -70,7 +86,18 @@
 
 ## 3. 已验证状态
 
-**当前交接点：** 仅用指定本地 Qwen 和虚构材料串行验收；启动指纹、耗时、输入和缓存见 [最新验收](ResearchLab/VALIDATION.md)。下列主请求、实际助手均匹配；辅助生成、压缩请求和完成压缩均为 0。
+**当前交接点（2026-12-31，基线 `7787308`）：P1 被本机推理服务阻塞。** 详见 [最新验收](ResearchLab/VALIDATION.md) 的启动指纹和分项说明。
+
+- 真实 `validate_local.py --assay-synth`，项目 `ada575977f84`。1,132.1 秒、首步重试 10 次，11 条主请求和 1 条错误助手记录的路由、智能体与档位匹配。辅助生成、压缩请求和完成压缩均为 0。`diagnostics []`、`Local validation stopped: request or model record failed`。归档错误含 502 和本机连接被主动拒绝，Magpie 目录正常，Windows 确认 `127.0.0.1:8090` 无监听。无工具调用、无有效终答，未进入第二批或无提示组。两组最新副本只演练了构建，没有模型分数。
+- `node --check .opencode/plugins/ichnia.js`、`uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 test_bridge.py -v` 92/92、`node --test test_plugin.mjs` 9/9（模拟平台、真实桥接）、根目录 `git -c core.safecrlf=false diff --check` 通过。`benchmark_local.py --comparison`：60 条虚构记录 6 页逐字段一致，29,692 → 18,808 字节，减少 36.66%，未换算成 token。三版相邻回读只通过离线正反例。
+
+**上一交接点（2026-12-30，基线 `7787308`）：** 全部仅用指定本地 Qwen、虚构材料串行验收，主请求与实际助手匹配，辅助生成和压缩均为 0。每次启动时的程序、插桩项目指纹和脱敏成本见 [验证记录](ResearchLab/VALIDATION.md)。
+
+- 单行 `validate_local.py --assay-synth`，题库 `ebbc09de60a0`，12/12：v1 35/35、v2 71/71，两个批次各三条整行引文命中，原条件、旧证据、独立反例与来源角色正确。v2 一次纠正后仍有未关联引号，修订记录与终答均未识别浓度等式，`failed assay checks: final_audit, outcome, conversion`。
+- 严格题库 `a091c6f538fe`、同一程序副本先 `--assay-synth` 后 `--assay-control`。有提示 7/7、35/35，`failed assay checks: final_audit, 异基质`；无提示 5/5、34/35，表格 `metric` 偏差，`incomplete or incorrect assay measurements, source or role`。均停于 v1。**最后修订了两批终答要求和表格指标校验，仅完成离线回归，待按第 4 节实跑。**
+- `node --check .opencode/plugins/ichnia.js`、`uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 test_bridge.py -v`（88/88）、`node --test test_plugin.mjs`（9/9）和根目录 `git -c core.safecrlf=false diff --check` 通过。`benchmark_local.py` 核对两版一条待查项：两索引八段共 65,473 字符，变更页 244 字符，进程内复测 33.56/4.14 ms。子进程测试第 3 次预留后中断，显式续跑恢复同 ID、C1，再调用一次，累计 4 次；平台与生成模拟，完整服务尚未验。
+
+**上一交接点（基线 `a65ab2f`）：** 仅用指定本地 Qwen 和虚构材料串行验收。下列主请求、实际助手均匹配；辅助生成、压缩请求和完成压缩均为 0。
 
 - `validate_local.py --assay-synth` 首测 9/9，v1 三条逐字段 35/35、整行引文 3/3；`failed assay checks: condition`，R1 未逐字保留。另有一次无效读取、一次提交拒绝和一次自动纠正。多行问题复测 2/2，只回读，`missing or inconsistent evidence`。临时 `.cmd` 重现 582 字符只传 42。当前版已改为单行条件，批处理转发两批问题和分页问题逐字一致。**尚未实跑修正后的字段场景和无提示对照**，不能声称第二批反证修订已经模型验证。
 - `validate_local.py --comparison-synth` 首测 15/15，六页、60 条、E47 原文和完整快照回读均通过，唯一直接引文编号 E47，`matched`。整份终答精确比对失败：`answer did not quote only the late serum result`。已明确终答格式并加脱敏诊断，断言未改。
@@ -235,11 +262,11 @@ node --test test_plugin.mjs
 
 ## 4. 未完成事项与下一步第一条指令
 
-1. 先读最新验收和 README，在根目录执行 `git status --short --untracked-files=all -- ResearchLab AGENTS.md HANDOFF.md .agents`，核对 HEAD 和本轮修改。进入 `ResearchLab/`，执行 `uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 validate_local.py --assay-synth`，从单行问题复测开始。根据 `assay checks`、`condition diagnostics` 逐项定位，保留精确字段、逐字条件、两批修订及整行终答断言。随后同一版用 `--assay-control` 串行对照，记录启动指纹和分项结果。不要重复已通过且无改动的场景。
-2. P3 已增补 `stats_gaps` 的语序和否定回归。下一步用独立虚构场景验多个真实候选的错误修复、反证保留和选优。仅完整隔离 OpenCode 进程异常中断后同一命令 ID 重入算服务恢复，核对原问题、原答、已有候选和 8 次累计上限，不得终止用户进程。P2 默认 256k 自然压缩、隔日续研和历史约束恢复另验，不能用累计输入或低阈值压缩代替。
+1. 先读最新验收和 README，在根目录执行 `git status --short --untracked-files=all -- ResearchLab AGENTS.md HANDOFF.md .agents`，核对 HEAD 和工作区。先核对指定模型后端是否恢复：本轮 `127.0.0.1:8090` 未监听，路由列在模型目录不代表能推理。仍不可用就报告阻塞，不切换、不自行改服务。恢复后在 `ResearchLab/` 执行 `uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 validate_local.py --assay-pair`。该入口依次执行 `--assay-synth` 与 `--assay-control`，无需再单独重复。记录两批实际字段、角色、终答、修订与成本。失败保留断言，误判先做正反例，自动纠正上限一次。
+2. P1 后单独运行 `validate_local.py --history-synth`，验证跨进程 v2、v3 的三页变化和两条长约束。另验默认 256k 自然多次压缩及隔日续研，不能以累计输入或低阈值代替。P3 参考上游 `orchestrator._maybe_apply_self_verification` 与 `candidate_selection.parse_choice`：按反馈重答，再从已有候选强制选一。当前插件另设引文、反证、统计冲突、有效自检门槛，缺合格候选时可以不推荐。下一步用独立虚构题验证多个真实候选的错误修复及选优；完整隔离 OpenCode 进程中断后验证原命令 ID、原问题、原答、候选、审计和 8 次累计上限，丢回复计费。不得终止用户进程。
 3. P4 按启动指纹记录输入、缓存、上下文峰值、失败提交、无效阅读及恢复成本。交付前执行第 3 节三条回归及根目录 `git -c core.safecrlf=false diff --check`，同步验证与交接。新问题先查现有 Issue，确属新增则用 `gh issue create` 脱敏建单。未授权全局安装、批量付费或大规模模型测试，60 篇真实论文分析仍待验。
 
-**下一轮交接提示词：** 阅读 HANDOFF.md 继续执行。按第 4 节从 P1 单行问题的 `--assay-synth` 接续。仅用 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 串行验收；私有材料只向指定本地 research 智能体离线开放，开发会话仅看脱敏统计。保留未提交修改、未跟踪文件、数据库、上游和全局设置。未经用户明确授权不要提交或推送。
+**下一轮交接提示词：** 阅读 HANDOFF.md 继续执行。按第 4 节先查推理后端，恢复后从 `--assay-pair` 接续。仅用 `magpie/group/local-origin-qwen4-35b-a3b#xhigh` 串行验收；私有材料只向指定本地 research 智能体离线开放，开发会话仅看脱敏统计。保留未提交修改、未跟踪文件、数据库、上游和全局设置。未经用户明确授权不要提交或推送。
 
 ## 5. 关键约束与已排雷事项
 
