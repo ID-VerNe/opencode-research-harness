@@ -173,7 +173,11 @@ def check_review_journal(lab, sid, review):
             raise AcceptanceError('unexpected review history or changed research version')
         journal = json.loads(rows[0][1])
         candidates = journal['candidates']
+        decision = dict(selected_id=review['selected_id'], fallback=review['fallback'],
+                        answer_sha256=hashlib.sha256(review['selected_text'].encode('utf8')).hexdigest())
         if (not journal.get('done') or journal.get('calls') != review['cumulative_calls']
+                or journal.get('decision') != decision or journal.get('attempts') != review['selection_attempts']
+                or journal.get('selection_check') != review.get('selection_check')
                 or journal['candidate_audits'] != review['candidate_audits'] or journal['rounds'] != review['rounds']
                 or candidates.get(review['selected_id']) != review.get('selected_text')
                 or set(candidates) != set(review['candidates'])):

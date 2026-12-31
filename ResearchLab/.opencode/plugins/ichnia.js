@@ -58,12 +58,19 @@ function readVersion(steps, includeSnapshots = false) {
       if (call.name !== 'research_recall') continue
       const result = toolResult(call)
       if (!result) {
-        versions.clear()
+        // A failed receipt invalidates the read. It cannot erase earlier history from an answer.
+        // For a clipped result the request can rule out a single version, never confirm one.
+        if (!includeSnapshots) versions.clear()
+        else if (call.state.status === 'completed' && Number.isSafeInteger(call.state.input?.version)) {
+          versions.add(call.state.input.version)
+          if ('change_offset' in call.state.input) versions.add(call.state.input.version - 1)
+        }
         index = parts = undefined
         complete = false
         continue
       }
       if ('state' in result && !result.last_answer_check && Number.isSafeInteger(result.base_version)) {
+        if (includeSnapshots) versions.add(result.base_version)
         if (calls.length !== 1) continue
         if (result.partial) {
           if (!includeSnapshots) versions.clear()
@@ -418,11 +425,11 @@ async function deepReview(call, packet, version, requestId, generate) {
   let selectionCheck = journal?.selection_check
   Object.assign(data, candidateAudits[current])
   const resumedFrom = rounds.length - (rounds.at(-1)?.awaiting_revision ? 1 : 0)
-  const saveJournal = async (done = false, reserve = false) => {
+  const saveJournal = async (done = false, reserve = false, decision) => {
     const saved = await bridge('review_checkpoint', call.sessionID, {
       request_id: requestId, version, expected_calls: cumulative, reserve,
       state: { candidates, rounds, candidate_audits: candidateAudits, current, verdict, attempts, done,
-        finalist, selection_check: selectionCheck },
+        finalist, selection_check: selectionCheck, decision },
     }, call.signal)
     if (!saved.saved || saved.calls !== cumulative + Number(reserve)) throw new Error('budget')
     cumulative = saved.calls
@@ -453,7 +460,7 @@ async function deepReview(call, packet, version, requestId, generate) {
       reason = '候选尚无有效自检，未推荐答案。请人工核对统计口径、条件和反证。'
       fallback = true
     }
-    await saveJournal(true)
+    await saveJournal(true, false, { selected_id: selected ?? null, fallback })
     const checkedIds = checked()
     const unchecked = Object.keys(candidates).filter(id => !checkedIds.has(id))
     return {

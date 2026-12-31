@@ -539,9 +539,16 @@ def version_changes(before, after, start):
     if type(start) is not int or start < 0:
         raise ValueError('change_offset 须为非负整数。')
     changes = []
-    prior, current = opposing_ids(before), opposing_ids(after)
+    old_links, new_links = measurements.opposing_links(before), measurements.opposing_links(after)
+    prior, current = ({eid for eid, _, _ in links} for links in (old_links, new_links))
     for eid in sorted(prior ^ current):
         changes.append(dict(field='opposing', id=eid, before=eid in prior, after=eid in current))
+    # A global transition already has a row above. Surface partial changes separately.
+    for link in sorted(old_links ^ new_links):
+        eid, owner, owner_id = link
+        if eid in prior and eid in current:
+            changes.append(dict(field='opposing_link', id=eid, owner=owner, owner_id=owner_id,
+                                before=link in old_links, after=link in new_links))
     for field in ('requirements', 'candidates', 'evidence'):
         old, new = ({r['id']: r for r in state[field]} for state in (before, after))
         for key in dict.fromkeys([*old, *new]):
@@ -736,6 +743,57 @@ def review_packet(db, state, args):
                 return packet
         raise ValueError('复查预算已用完，或断点缺少匹配的原问题、版本或回答，不重复请求。')
     return packet
+
+
+def validate_review_progress(prior, state, reserve):
+    """Keep recorded verdicts across retries. Only the pending revision may be completed."""
+    pool = state['candidates']
+    before, rounds = prior.get('rounds', []), state.get('rounds', [])
+    attempts = state.get('attempts', 0)
+    if (not isinstance(rounds, list) or not len(before) <= len(rounds) <= min(3, len(before) + 1)
+            or type(attempts) is not int or not prior.get('attempts', 0) <= attempts <= 2):
+        raise ValueError('审查轮次或选择次数异常。')
+    for old, new in zip(before, rounds):
+        if old == new:
+            continue
+        if (not old.get('awaiting_revision') or not isinstance(new, dict) or 'revision' not in new
+                or {k: v for k, v in old.items() if k != 'awaiting_revision'} !=
+                   {k: v for k, v in new.items() if k not in ('revision', 'reject_reason')}):
+            raise ValueError('不能改写已保存的审查结论。')
+    for key in ('finalist', 'selection_check'):
+        if prior.get(key) is not None and prior[key] != state.get(key):
+            raise ValueError('不能改写选优或选后审查记录。')
+    reviews = rounds.copy()
+    if 'selection_check' in state:
+        reviews.append(state['selection_check'])
+    if any(not isinstance(r, dict) or r.get('checked') not in pool or r.get('verdict') not in
+           ('supported', 'uncertain', 'unsupported', 'unparseable') for r in reviews):
+        raise ValueError('审查记录缺少候选或结论。')
+    spent = len(reviews) + sum('revision' in r for r in rounds) + attempts
+    if spent > prior['calls'] + int(reserve):
+        raise ValueError('审查记录超出已预留的请求数。')
+    if not state.get('done'):
+        if 'decision' in state:
+            raise ValueError('审查尚未结束。')
+        return
+    decision = state.get('decision')
+    audits = state.get('candidate_audits')
+    if (reserve or not rounds or any(r.get('awaiting_revision') for r in rounds)
+            or not isinstance(audits, dict) or audits.keys() != pool.keys()
+            or not isinstance(decision, dict) or set(decision) != {'selected_id', 'fallback'}
+            or type(decision['fallback']) is not bool):
+        raise ValueError('审查结果或候选核对记录不完整。')
+    selected = decision['selected_id']
+    if selected is None and decision['fallback']:
+        return
+    verdicts = {r['verdict'] for r in reviews if r['checked'] == selected}
+    audit = audits.get(selected) or {}
+    if (not verdicts.intersection(('supported', 'uncertain')) or 'unsupported' in verdicts
+            or audit.get('missing_opposing') != [] or audit.get('missing_required_quotes') != []
+            or audit.get('interpretation', {}).get('error_type_conflicts') != []
+            or 'finalist' in state and state['finalist']['id'] != selected):
+        raise ValueError('最终候选未通过审查或缺少有效自检。')
+    state['decision'] = decision | dict(answer_sha256=hashlib.sha256(pool[selected].encode('utf8')).hexdigest())
 
 
 def select_review(raw, candidates, selection_only=False):
@@ -972,6 +1030,7 @@ def process(db, op, args, question=None, prompt=None):
                     raise ValueError('深度复查累计调用预算耗尽。')
                 calls += 1
             state = args['state'] | {'calls': calls, 'question_sha256': prior['question_sha256']}
+            validate_review_progress(prior, state, bool(args.get('reserve')))
             db.execute('INSERT INTO review_journal(request_id, version, state, updated) VALUES (?,?,?,CURRENT_TIMESTAMP) '
                         'ON CONFLICT(request_id) DO UPDATE SET state=excluded.state, updated=CURRENT_TIMESTAMP',
                        (rid, target, json.dumps(state, ensure_ascii=False, separators=(',', ':'))))
@@ -1080,12 +1139,12 @@ def process(db, op, args, question=None, prompt=None):
         if evidence != previous.get(evidence['id']) and not contains_quote(source['content'], evidence['quote']):
             raise ValueError(evidence['id'] + ': 引文不能截断数值或遗漏正负号，请复制完整数字及相邻原文。')
     if state:
-        prior = opposing_ids(state)
-        old = {e['id']: e for e in state['evidence'] if e['id'] in prior}
-        remaining = opposing_ids(merged)
-        new = {e['id']: e for e in merged['evidence'] if e['id'] in remaining}
-        changed = {eid for eid, row in old.items() if eid not in new or any(
-            row[k] != new[eid][k] for k in ('observation_id', 'quote'))}
+        prior_links = measurements.opposing_links(state)
+        removed_links = prior_links - measurements.opposing_links(merged)
+        changed = {eid for eid, _, _ in removed_links}
+        new = {e['id']: e for e in merged['evidence']}
+        changed.update(eid for eid, _, _ in prior_links if eid not in new or any(
+            previous[eid][k] != new[eid][k] for k in ('observation_id', 'quote')))
         explained = {eid for r in merged['investigated'] if r not in state['investigated'] and re.search(r'\w', REFERENCE.sub('', r['outcome']))
                      for eid in REFERENCE.findall(r['outcome'])}
         if changed - explained:

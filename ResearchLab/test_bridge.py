@@ -561,6 +561,43 @@ class ResearchTests(unittest.TestCase):
         journal = self.call('review', request | dict(resume_only=True))['journal']
         self.assertEqual((journal['calls'], journal['candidates']), (1, candidates))
 
+    def test_review_journal_rejects_erased_veto_and_records_the_final_decision(self):
+        self.seed()
+        cmd = dict(request_id='decision', version=1)
+        question = dict(question='人数？', text='人数 [E1]', deep=True, **cmd)
+        initial = self.call('review', question)
+        def save(state, calls, reserve=False):
+            return self.call('review_checkpoint', cmd | dict(state=state, expected_calls=calls, reserve=reserve))
+        pool = initial['candidates']
+        audit = dict(missing_opposing=[], missing_required_quotes=[], interpretation=dict(error_type_conflicts=[]))
+        first = dict(checked='C0', verdict='unsupported', rationale='未说明人数')
+        base = dict(candidates=pool, candidate_audits={'C0': audit}, rounds=[], done=False, attempts=0)
+        save(base, 0, True)
+        pending = base | dict(rounds=[first | dict(awaiting_revision=True)])
+        save(pending, 1, True)
+        for tamper in ([], [first | dict(verdict='supported')], [first | dict(checked='C1')]):
+            with self.assertRaisesRegex(ValueError, '审查'):
+                save(pending | dict(rounds=tamper), 2)
+        second = dict(checked='C1', verdict='supported', rationale='样本内')
+        revised = dict(candidates=pool | dict(C1='30 人 [E1]'), rounds=[first | dict(revision='C1')],
+                       candidate_audits={'C0': audit, 'C1': audit}, attempts=0)
+        save(revised, 2)
+        save(revised, 2, True)
+        final = revised | dict(done=True, rounds=revised['rounds']+[second], decision=dict(selected_id='C1', fallback=False))
+        for bad in (dict(decision=dict(selected_id='C0', fallback=True)), dict(rounds=revised['rounds']),
+                    dict(candidate_audits={'C0': audit}), dict(decision=None), dict(attempts=3),
+                    dict(candidate_audits={'C0': audit, 'C1': audit | dict(missing_opposing=['E2'])}),
+                    dict(candidate_audits={'C0': audit, 'C1': audit | dict(interpretation=dict(error_type_conflicts=['E1']))})):
+            with self.assertRaises(ValueError):
+                save(final | bad, 3)
+        self.assertEqual(self.call('review', question)['journal']['calls'], 3)
+        save(final, 3)
+        state = self.call('review_checkpoint', cmd)['state']
+        self.assertEqual((state['decision']['selected_id'], state['decision']['fallback']), ('C1', False))
+        self.assertEqual(state['decision']['answer_sha256'], validate_local.hashlib.sha256('30 人 [E1]'.encode()).hexdigest())
+        with self.assertRaises(ValueError):
+            self.call('review', question)
+
     def test_review_budget_and_choice(self):
         self.seed()
         self.call('commit', dict(base_version=1, patch=dict(set=dict(draft_answer='原文：“组内共 30 人。”[E1]'))))
@@ -1170,6 +1207,37 @@ class ResearchTests(unittest.TestCase):
                             (trace, answer.replace('E47', 'E54')), (trace, '“17.4 fM”[E47]')]:
             with self.assertRaises(fixtures.AcceptanceError), patch('builtins.print'):
                 fixtures.check_pages(state, calls, audit | dict(tool_batches=[1]*len(calls)), text)
+
+    def test_withdrawing_one_of_several_opposing_links_needs_a_reason(self):
+        self.seed()
+        req = dict(id='R1', condition='人数', status='contradicted', evidence=['E1'])
+        other = req | dict(id='R2', condition='全部样本少于 20 人')
+        cand = dict(id='C1', answer='均少于 20 人', status='rejected', supports=[], contradicts=['E1'],
+                    missing=['R1'], note='人数相反')
+        self.call('commit', dict(base_version=1, patch=dict(requirements=dict(update=[req], add=[other]),
+                                                           candidates=dict(add=[cand]))))
+        old = self.call('recall', {})['state']
+        drop_req = dict(requirements=dict(update=[req | dict(status='unresolved', evidence=[])]))
+        drop_candidate = dict(candidates=dict(delete=['C1']))
+        for delta in (drop_req, drop_candidate):
+            for reason in (None, '[E2] 无关说明'):
+                attempt = dict(delta)
+                if reason:
+                    attempt['investigated'] = dict(add=[dict(path='复查', outcome=reason, revisit_if='全文')])
+                with self.assertRaisesRegex(ValueError, '撤回'):
+                    self.call('commit', dict(base_version=2, patch=attempt))
+        self.assertEqual(self.call('recall', {})['state'], old)
+        note = dict(path='样本', outcome='[E1] 不适用于 R1，仍反驳 R2', revisit_if='复查')
+        self.call('commit', dict(base_version=2, patch=drop_req | dict(investigated=dict(add=[note]))))
+        changes = self.call('recall', dict(version=3, change_offset=0))['changes']
+        self.assertIn(dict(field='opposing_link', id='E1', owner='requirements', owner_id='R1',
+                           before=True, after=False), changes)
+        self.assertFalse(any(r['field'] == 'opposing' for r in changes))
+        self.assertEqual(self.call('audit', dict(version=3, text='[E2]'))['missing_opposing'], ['E1'])
+        self.assertEqual(self.call('recall', dict(version=2))['state'], old)
+        self.call('commit', dict(base_version=3, patch=dict(requirements=dict(update=[req]))))
+        self.assertIn(dict(field='opposing_link', id='E1', owner='requirements', owner_id='R1', before=False, after=True),
+                      self.call('recall', dict(version=4, change_offset=0))['changes'])
 
     def test_version_changes_keep_opposing_transitions_and_pending_work(self):
         # Only adjacent snapshots are compared. An intermediate counterexample must remain discoverable.

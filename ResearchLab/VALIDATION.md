@@ -2,7 +2,31 @@
 
 环境：Windows、OpenCode 2.7.0、Node.js 22、uv 离线缓存、Python 3.12。科研模型测试均在专用会话运行，核对 OpenCode 的 `providerID=magpie`、`id=group/local-origin-qwen4-35b-a3b`、`variant=xhigh`。这是 OpenCode 记录的路由与档位；没有检查服务端的权重文件。模型与全局配置保持原样。
 
-## 最新验收 · 本地推理连接失败、成对验收与比较页（2026-12-31）
+## 最新验收 · 指定路由已可推理，P1 带提示通过，无提示首批失败（2026-12-31）
+
+### 真实本地 Qwen · `--assay-pair`
+
+接手基线 `f756a2f`。在 `ResearchLab/` 执行 `uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 validate_local.py --assay-pair`。只用虚构材料，启动时已固定两份隔离项目，归一化字段提示开关后逐文件一致。源文件 SHA-256 前 12 位：`ichnia.js=ba6c31e61303`、`bridge.py=d2f58eb1a934`、`measurements.py=f8652e1b6342`、`validate_local.py=d0652b756633`、`research.md=c44c2f190ea9`、`validation_fixtures.py=281580fc402b`。插桩项目：带提示 `00d0aa12784a`，无提示 `71108e6cd585`。本轮后续代码改动未进入这两份副本。
+
+共 17 次主请求、17 条实际助手记录，均匹配指定 `research`、路由与 `xhigh`。辅助生成、压缩请求、完成压缩、平台裁剪均为 0。表中输入以本轮助手记录 `turn_prompt_tokens` 为准，包含缓存。每批均成功读取 3 个新来源、2 次回读、1 次成功提交；失败或重复读取、工具执行错误和终答自动纠正均为 0。被拒的提交单列。
+
+| 组别与批次 | 实际字段正确率 | 来源角色与比较行 | 主请求 | 拒绝提交 | 单步输入峰值 | 本批累计输入 | 缓存读 / 写 | 耗时（秒） |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 带提示 1 | 35/35（100%） | 3/3 | 5 | 0 | 27,061 | 80,301 | 67,728 / 0 | 143.9 |
+| 带提示 2 | 新增 36/36，累计 71/71（均 100%） | 新增 3/3，累计 6/6 | 5 | 0 | 58,303 | 203,462 | 194,783 / 0 | 258.1 |
+| 无提示 1 | 25/35（71.43%） | 2/3 | 7 | 2 | 39,449 | 168,365 | 161,945 / 0 | 700.3 |
+| 无提示 2 | 累计 71、增量 36 均未测 | 未测 | — | — | — | — | — | — |
+
+- **带提示**：两批合计 402.0 秒，输入 283,763，缓存读 262,511。每批新增的 3 条整行直接引文均准确，终答均 `matched`，无漏引反证。v1 三条原始研究，R1 保留原假设、状态 `unresolved`，正确排除异基质。v2 旧证据保留 3/3，累计 4 条原始研究、1 条配套重复报告、1 条综述转引。新调查和终答均给出 `5000 pM = 5 nM`、`18.0 fM > 10 fM` 及推翻假设的理由。唯一独立反例为 C.pdf，R1 原文未变、状态更新为 `contradicted`，各来源标签及待查项通过。累计输入不代表触发了自然压缩。
+- **无提示**：v1 来源原文一致 3/3，直接引文覆盖 3 个指定文件，终答引文 `matched`、无漏引；仅 2 条测量绑定。`signal.txt` 两次拒绝分类均为 `原文`、`均值`，最后留下与误差有关的未绑定理由。缺 `origin`、`condition`、`metric`、`statistic`、`value`、`unit`、`error`、`error_type`、`n`、`replicate_type`。该条缺比较行，角色与来源链接联合核验未通过，无法单凭此认定证据原始角色填写错误。条件统计为 1 条 `unresolved`。字段断言先失败，未执行严格整行、假设逐字保留、终答状态与标签等后续断言。未运行第二批，不能评价换算、阈值、修订或独立反例。`Local validation stopped: --assay-control: incomplete or incorrect assay measurements, source or role`，退出码 1。已开 [#38](https://github.com/ID-VerNe/opencode-research-harness/issues/38)；两次拒绝的具体错填方式尚不能从分类确定。
+
+### 离线回归与范围
+
+虚构回归先复现：部分撤回反证关联未被拒绝（#35）、裁剪后的混版回答进入单版复核（#36）、复查断点能删除已有否决（#37）。修复后 `node --check .opencode/plugins/ichnia.js`、`uv run --no-config --offline --no-project --python 3.12 --with-requirements requirements.txt python -B -X utf8 test_bridge.py -v`（94/94）通过。历史三版 `--history-synth`、默认 256k 多次自然压缩及隔日续研、多候选统计纠错与整进程中断、紧凑比较页真实 token 成本均未实跑。没有重跑已通过的昂贵场景。
+
+`node --test test_plugin.mjs` 9/9 通过，耗时 882.2 秒（模拟平台、真实桥接及插件子进程）。根目录 `git -c core.safecrlf=false diff --check` 通过。
+
+## 历史验收 · 本地推理连接失败、成对验收与比较页（2026-12-31，后续实跑已恢复）
 
 ### 真实平台调用失败：P1 未得到模型回答
 

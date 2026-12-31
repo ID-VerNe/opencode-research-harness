@@ -366,10 +366,21 @@ test('a large state needs a latest index and one complete ordered series before 
     { type: 'assistant', agent: 'research', model, finish: 'stop', content: [{ type: 'text', text: '已对照两个版本。' }] },
     { type: 'user', text: '[research-check]' },
   ]
-  for (const history of [[next, ...pages, step(delta)], [step(delta), next, ...pages]]) {
+  const cutDelta = step(delta)
+  cutDelta.content[0].state.metadata = { truncated: true }
+  cutDelta.content[0].state.input = { version: 2, change_offset: 0 }
+  const cutOld = step(b)
+  cutOld.content[0].state.input = { version: 1, part: 2 }
+  cutOld.content[0].state.truncated = true
+  for (const history of [[next, ...pages, step(delta)], [step(delta), next, ...pages],
+    [step(delta), truncated, next, ...pages], [step(page), platformCut, next, ...pages],
+    [cutDelta, next, ...pages], [cutOld, next, ...pages]]) {
     transcripts.set(id, [prompt, ...history, ...end])
     assert.equal((await run('research_recall', { check_last_answer: true }, id)).last_answer_check.status, 'unavailable')
   }
+  // Re-reading one clipped version in full still works, without granting access from the clipped receipt.
+  transcripts.set(id, [prompt, cutOld, index, step(a), step(b), step(c), ...end])
+  assert.equal((await run('research_recall', { check_last_answer: true }, id)).last_answer_check.checked_version, 1)
   // A later commit and its own full read-back start an independent verification boundary.
   transcripts.set(id, [prompt, step(delta), next, ...pages])
   const saved = await run('commit_research_state', { base_version: 2, patch: { next_checks: { add: ['再核对'] } } }, id)

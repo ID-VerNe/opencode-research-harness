@@ -693,10 +693,17 @@ def missing_comparison_fields(m):
     return missing
 
 
+def opposing_links(state):
+    """Keep each use of a counterexample distinct, even when the same E ID is reused."""
+    # Read-only projections used by comparison and search may omit the owner ID.
+    links = {(eid, 'candidates', c.get('id')) for c in state.get('candidates', []) for eid in c.get('contradicts', [])}
+    links.update((eid, 'requirements', r.get('id')) for r in state.get('requirements', [])
+                 if r.get('status') == 'contradicted' for eid in r.get('evidence', []))
+    return links
+
+
 def opposing_ids(state):
-    ids = {eid for c in state.get('candidates', []) for eid in c.get('contradicts', [])}
-    ids.update(eid for r in state.get('requirements', []) if r.get('status') == 'contradicted' for eid in r.get('evidence', []))
-    return ids
+    return {eid for eid, _, _ in opposing_links(state)}
 
 
 def condition_differences(rows):
