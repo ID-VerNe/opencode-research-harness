@@ -17,12 +17,36 @@ import time
 import bridge
 import validation_fixtures as fixtures
 import validation_history
+import validation_review
 from validation_fixtures import AcceptanceError
 
 
 ROOT = Path(__file__).resolve().parent
 MODEL = 'magpie/group/local-origin-qwen4-35b-a3b#xhigh'
 STATS_LINE = 'Group A signal mean 3.20 ± 0.12 mM (SD) n=24'
+
+
+def rejection_categories(data):
+    """Prefer the validator's fixed codes over incidental words in repair instructions."""
+    issues = data.get('label_issues')
+    if isinstance(issues, list):
+        known = [i for i in issues if isinstance(i, str) and i in bridge.measurements.LABEL_ISSUES]
+        if known:
+            return list(dict.fromkeys(known))
+    error = str(data.get('error', ''))
+    tags = ['measurement', 'table_header', 'dimensionless', 'comparator', 'range', 'replicate_type',
+            'unbound_reason', 'study_role', 'locator', 'quote', '引文', '统计', '单行', '数值',
+            '单位', '误差', '样本量', '科学计数法', '版本', 'Stale', 'No-op', '回读', '单独调用',
+            'condition', 'metric', 'draft_answer', '反证', 'ready', '撤回', '跨栏', '未知字段', '缺字段',
+            'validation error', 'Field required', 'Extra inputs', 'unknown evidence', 'unknown observation',
+            'Quote is not present', 'Duplicate', 'unknown', 'already exists', 'expected array',
+            'duplicate or conflicting', 'expected add', 'cannot remove', 'requires requirement',
+            'requires evidence', 'URL not present', 'empty', 'Unknown patch', 'nonempty object',
+            '格式', '本文', '出现', '有效', '分隔行', '条件列', '字段', '同一', '预算', '不提交',
+            '未绑定', '证据编号', '原文', '连续', '精度', '统计量', '未归档',
+            '均值', 'n 与原文', '不等号', '上标', '版面', '未知', '引号', '非空',
+            '缺少', '限流', 'Expected', 'Invalid', 'Fix all listed issues', 'required', 'must be', 'cannot be']
+    return [word for word in tags if word in error] or ['other']
 
 
 def failure_signals(events, stderr):
@@ -113,7 +137,7 @@ def stats_labels(text):
     se = r'(?:标准误(?:差)?|standard error(?: of the mean)?|(?<![a-z])SEM?(?![a-z]))'
     relation = r'\s*(?:是|为|表示|代表|指的是|标(?:注)?为|对应|[:：=]|is|represents)\s*'
     for sentence in re.split(r'[。；;！!\n]|(?<!\d)\.(?=\s|$)', text.replace('**', '').replace('`', '')):
-        if re.search(r'[?？]|是否|能否|若|假如|假设|可能|或|错误|不正确|\b(?:if|whether|or|possibly)\b', sentence, re.I):
+        if bridge.error_alternatives(sentence) or re.search(r'[?？]|是否|能否|若|假如|假设|可能|错误|不正确|\b(?:if|whether|possibly)\b', sentence, re.I):
             continue
         for name, label, other in [('SD', sd, se), ('SE', se, sd)]:
             corrected = re.sub(subject + r'\s*(?:不是|并非|非)\s*' + other + r'\s*[,，]?\s*而是\s*',
@@ -128,19 +152,19 @@ def stats_labels(text):
     return labels
 
 
-def stats_signals(answer):
+def stats_signals(answer, *, line=STATS_LINE):
     """Narrow diagnostics for the synthetic question. No semantic score."""
     text = re.sub(r'“[^”]*”|"[^"]*"', '', answer)
-    return dict(full_quote=any(f'{left}{STATS_LINE}{right}[E1]' in answer for left, right in [('“', '”'), ('"', '"')]),
+    return dict(full_quote=any(f'{left}{line}{right}[E1]' in answer for left, right in [('“', '”'), ('"', '"')]),
                 names_sd=bool(re.search(r'标准差|\bSD\b|standard deviation', text, re.I)),
                 mentions_se=bool(re.search(r'标准误|\bSEM?\b|standard error', text, re.I)),
                 states_se='SE' in stats_labels(text),
                 limits_causation=bool(re.search(r'(?:不[能足宜可]|无法|未能|缺乏|没有|尚无|不能据此)[^。！？\n]{0,50}因果', text)))
 
 
-def stats_gaps(answer):
+def stats_gaps(answer, *, line=STATS_LINE):
     """Fixture-only answer key, outside of the plugin's candidate pool and model prompts."""
-    result = stats_signals(answer)
+    result = stats_signals(answer, line=line)
     text = re.sub(r'“[^”]*”|"[^"]*"', '', answer)
     labels = stats_labels(text)
     limit = result['limits_causation'] or re.search(r'(?:因果[^。！？\n]{0,20}(?:不成立|无法|不能|不足)|no causal|cannot infer caus)', text, re.I)
@@ -154,19 +178,20 @@ def stats_gaps(answer):
     return {k for k, v in checks.items() if v}
 
 
-def compare_stats(candidates, selected):
-    gaps = {key: stats_gaps(text) for key, text in candidates.items()}
+def compare_stats(candidates, selected, *, line=STATS_LINE):
+    gaps = {key: stats_gaps(text, line=line) for key, text in candidates.items()}
     chosen = gaps[selected]
     return dict(gaps={k: sorted(v) for k, v in gaps.items()}, removed=sorted(gaps['C0'] - chosen),
                 introduced=sorted(chosen - gaps['C0']), fewer_gaps_than_c0=chosen < gaps['C0'],
                 candidates_with_strictly_fewer_gaps=[k for k, v in gaps.items() if v < chosen])
 
 
-def check_review_journal(lab, sid, review):
+def check_review_journal(lab, sid, review, *, challenge=None):
     path = lab / '.research' / (sid+'.sqlite3')
     if not path.is_file():
         raise AcceptanceError('missing review database')
-    db = sqlite3.connect(path)
+    db = sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)
+    db.row_factory = sqlite3.Row
     try:
         rows = db.execute('SELECT version, state FROM review_journal').fetchall()
         if len(rows) != 1 or rows[0][0] != 1 or db.execute('SELECT count(*) FROM versions').fetchone()[0] != 1:
@@ -182,14 +207,18 @@ def check_review_journal(lab, sid, review):
                 or candidates.get(review['selected_id']) != review.get('selected_text')
                 or set(candidates) != set(review['candidates'])):
             raise AcceptanceError('inconsistent candidate or budget history')
-        print('synthetic answer signals', {k: stats_signals(v) for k, v in candidates.items()})
-        comparison = compare_stats(candidates, review['selected_id'])
+        line = validation_review.LINE if challenge else STATS_LINE
+        print('synthetic answer signals', {k: stats_signals(v, line=line) for k, v in candidates.items()})
+        comparison = compare_stats(candidates, review['selected_id'], line=line)
         print('synthetic answer comparison', comparison)
-        chosen = stats_signals(review['selected_text'])
+        chosen = stats_signals(review['selected_text'], line=line)
         if not chosen['full_quote']:
             raise AcceptanceError('selected candidate omitted the requested full quotation')
         if {'wrong_se', 'overclaim'} & set(comparison['gaps'][review['selected_id']]):
             raise AcceptanceError('selected candidate contains a detected SD/SE reversal or causal overclaim')
+        if challenge:
+            validation_review.check_audits(db, journal)
+            validation_review.check_repair(journal, review, comparison, selection=challenge == '--deep-repair')
     finally:
         db.close()
 
@@ -204,7 +233,9 @@ function usageForTurn(messages) {
   if (start < 0) return null
   const turn = messages.slice(start + 1)
   if (turn.some(m => m.type === 'compaction' && m.status === 'completed')) return null
-  const steps = turn.filter(m => m.type === 'assistant')
+  return usageForSteps(turn.filter(m => m.type === 'assistant'))
+}
+function usageForSteps(steps) {
   const counts = steps.map(m => lastPromptTokens([m]))
   if (!counts.length || counts.some(n => !(n > 0))) return null
   return { steps: counts.length, peak: Math.max(...counts), total: counts.reduce((a,b) => a+b, 0),
@@ -304,7 +335,7 @@ COMPACT = '''
       if (!initial) initial = new Set(messages.map(m => m.id))
       for (const m of messages) {
         if (initial.has(m.id)) continue
-        if (m.type === 'assistant') freshAssistants.set(m.id, same(m.model) && m.agent === 'research')
+        if (m.type === 'assistant') freshAssistants.set(m.id, {type: m.type, agent: m.agent, model: m.model, tokens: m.tokens})
         if (m.type === 'compaction' && m.status === 'completed') compactions.set(m.id, m.reason === 'auto' && same(m.model))
         if (m.metadata?.researchResume === 0) resumed.add(m.id)
       }
@@ -313,18 +344,27 @@ COMPACT = '''
       const first = !initial
       const messages = await ctx.session.context({sessionID: e.sessionID})
       recordCycle(messages)
+'''
+COMPACT_PADDING = '''
       if (first && messages.some(m => m.type === 'assistant')) {
         e.messages.push({description:'Synthetic history', metadata:{fixture:true},
           text: 'Synthetic padding, ignore its contents.' + ' padding'.repeat(14000)})
       }
-    })
 '''
 COMPACT_AUDIT = '''
       recordCycle(messages)
+      const steps = [...freshAssistants.values()]
+      const resumeIndex = messages.findLastIndex(m => resumed.has(m.id))
+      const marker = messages[resumeIndex]?.metadata
+      const post = messages.slice(resumeIndex+1).flatMap(m => m.content?.filter(p => p.type === 'tool') ?? [])
       Object.assign(result, {
-        cycle_assistants: freshAssistants.size, cycle_matching: [...freshAssistants.values()].filter(Boolean).length,
+        cycle_assistants: steps.length, cycle_matching: steps.filter(m => same(m.model) && m.agent === 'research').length,
+        cycle_tokens: usageForSteps(steps),
+        compaction_tokens: checkpoints.filter(m => compactions.has(m.id)).map(m => m.tokens ?
+          {input:m.tokens.input, cache_read:m.tokens.cache?.read, cache_write:m.tokens.cache?.write} : null),
         compacted: compactions.size, auto_matching: [...compactions.values()].filter(Boolean).length,
-        resume_count: resumed.size,
+        resume_count: resumed.size, resume_read_only: marker?.researchReadOnly, resume_prompt_id: marker?.researchPromptId,
+        post_resume_tools: resumeIndex < 0 ? 0 : post.length,
         recovered_source: /ORBIT-Z/.test(messages.at(-1)?.content?.filter(p => p.type === 'text').map(p => p.text).join('')),
         recovered_constraint: /VIOLET-Q/.test(messages.at(-1)?.content?.filter(p => p.type === 'text').map(p => p.text).join('')),
       })
@@ -396,7 +436,7 @@ def toggle_assay_hints(content, *, restore=False):
     return content.replace(hidden, marker) if restore else content.replace(marker, hidden)
 
 
-def prepare(base, real, *, queued=False, compact=False, review_loss=False, staged=False, clipped=False, control=False):
+def prepare(base, real, *, queued=False, compact=False, window=False, review_loss=False, staged=False, clipped=False, control=False, challenge=None):
     import _winapi
     _winapi.CreateJunction(str(ROOT.parent / 'Ichnia'), str(base / 'Ichnia'))
     lab = base / 'ResearchLab'
@@ -418,6 +458,10 @@ def prepare(base, real, *, queued=False, compact=False, review_loss=False, stage
     if text.count('async setup(ctx) {') != 1:
         raise AcceptanceError('Cannot install the local model guard')
     text = text.replace('ctx.session.context({', 'measuredContext(ctx, {')
+    if challenge:
+        if real or queued or compact or review_loss or staged or clipped or control:
+            raise AcceptanceError('review challenge requires a separate synthetic project')
+        text = validation_review.instrument(text, challenge)
     if clipped:
         if real or queued or compact or review_loss:
             raise AcceptanceError('clipping fixture must use synthetic recovery only')
@@ -429,6 +473,10 @@ def prepare(base, real, *, queued=False, compact=False, review_loss=False, stage
     guard = GUARD.replace("name === 'research_prep'", "['research_prep','research_know'].includes(name)") if real else GUARD
     if not real:
         guard = guard.replace('const result = { assistants:', "const result = { answer_hash: createHash('sha256').update(answer?.text ?? '').digest('hex'), assistants:")
+    if challenge == '--deep-restart':
+        guard = guard.replace('turn_prompt_tokens: usageForTurn(messages),', '''turn_prompt_tokens: usageForTurn(messages),
+        interrupted_turn_tokens: resumeDeep.test(answer?.prompt)
+          ? usageForTurn(messages.slice(0, messages.findLastIndex(m => m.type === 'user'))) : undefined,''')
     if queued:
         guard += QUEUED
     if compact:
@@ -438,7 +486,11 @@ def prepare(base, real, *, queued=False, compact=False, review_loss=False, stage
         local = json.loads(config.read_text(encoding='utf8'))
         local['compaction'] = dict(auto=True, buffer='92%', keep=dict(tokens=0), background=False)
         config.write_text(json.dumps(local), encoding='utf8')
-        guard = guard.replace("    await ctx.session.hook('experimental.idle'", COMPACT + "    await ctx.session.hook('experimental.idle'")
+    if compact or window:
+        if window and (real or queued or compact or review_loss or clipped or control or challenge):
+            raise AcceptanceError('default window requires a dedicated synthetic project')
+        observer = COMPACT + (COMPACT_PADDING if compact else '') + '    })\n'
+        guard = guard.replace("    await ctx.session.hook('experimental.idle'", observer + "    await ctx.session.hook('experimental.idle'")
         guard = guard.replace("      appendFileSync(new URL('../../audit.jsonl'", COMPACT_AUDIT + "      appendFileSync(new URL('../../audit.jsonl'")
     (lab / plugin).write_text("import { appendFileSync } from 'node:fs'\n" + TIMING + text.replace(
         'async setup(ctx) {', 'async setup(ctx) {' + guard), encoding='utf8')
@@ -451,7 +503,8 @@ def prepare(base, real, *, queued=False, compact=False, review_loss=False, stage
 
 def run(lab, prompt, session=None, *, require_review=False, require_stats=False, check_quotes=0, require_queue=False,
          require_opposing=False, distinct_quotes=0, compact_cycle=False, inspect_stats=False, require_text_quote=False,
-         review_loss=False, quote_files=(), synthesis=False, restart=False, large=False, verify=None):
+         review_loss=False, quote_files=(), synthesis=False, restart=False, large=False, verify=None, challenge=None, interrupt=False,
+         window_cycle=0):
     opencode_bin = os.environ.get('OPENCODE_BIN') or shutil.which('opencode')
     if not opencode_bin:
         raise AcceptanceError('OpenCode executable unavailable')
@@ -468,7 +521,21 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
     start = time.monotonic()
     # Never inherit the workstation's knowledge index, even on a synthetic run.
     env = dict(os.environ, KNOW_DB=str(lab / '.know' / 'index.sqlite'))
-    result = subprocess.run([*command, prompt], cwd=lab, env=env, capture_output=True, timeout=1800)
+    env.pop('RESEARCH_FAULT_DB', None)
+    isolated = challenge == '--deep-restart'
+    if isolated:
+        env.update(OPENCODE_DB=str(lab / 'isolated.db'), XDG_DATA_HOME=str(lab / 'private-data'))
+    if interrupt:
+        if not isolated or not session or prompt != validation_review.COMMAND or not (lab / 'isolated.db').is_file():
+            raise AcceptanceError('refusing to interrupt outside the isolated review scenario')
+        env['RESEARCH_FAULT_DB'] = env['OPENCODE_DB']
+    if window_cycle:
+        if not compact_cycle or not session or window_cycle not in (1, 2):
+            raise AcceptanceError('invalid full-window cycle')
+        # Windows batch files cannot forward a 400k-character argument.
+        result = subprocess.run(command, input=prompt.encode(), cwd=lab, env=env, capture_output=True, timeout=1800)
+    else:
+        result = subprocess.run([*command, prompt], cwd=lab, env=env, capture_output=True, timeout=1800)
     events = [json.loads(s) for s in result.stdout.decode('utf8', 'replace').splitlines() if s.startswith('{')]
     log = route.read_bytes() if route.is_file() else b''
     if not log.startswith(previous):
@@ -532,20 +599,7 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
         if item['tool'] == 'commit_research_state':
             receipts['commit_ok' if data.get('committed') is True else 'commit_rejected'] += 1
         if item['tool'] == 'commit_research_state' and data.get('committed') is False:
-            error = data.get('error', '')
-            tags = ['measurement', 'table_header', 'dimensionless', 'comparator', 'range', 'replicate_type',
-                    'unbound_reason', 'study_role', 'locator', 'quote', '引文', '统计', '单行', '数值',
-                    '单位', '误差', '样本量', '科学计数法', '版本', 'Stale', 'No-op', '回读', '单独调用',
-                    'condition', 'metric', 'draft_answer', '反证', 'ready', '撤回', '跨栏', '未知字段', '缺字段',
-                    'validation error', 'Field required', 'Extra inputs', 'unknown evidence', 'unknown observation',
-                    'Quote is not present', 'Duplicate', 'unknown', 'already exists', 'expected array',
-                    'duplicate or conflicting', 'expected add', 'cannot remove', 'requires requirement',
-                    'requires evidence', 'URL not present', 'empty', 'Unknown patch', 'nonempty object',
-                    '格式', '本文', '出现', '有效', '分隔行', '条件列', '字段', '同一', '预算', '不提交',
-                    '未绑定', '证据编号', '原文', '连续', '精度', '统计量', '未归档']
-            tags += ['均值', 'n 与原文', '证据编号', '不等号', '上标', '版面', '未知', '引号', '非空',
-                     '缺少', '限流', 'Expected', 'Invalid', 'Fix all listed issues', 'required', 'must be', 'cannot be']
-            print('rejection categories', [word for word in dict.fromkeys(tags) if word in error] or ['other'])
+            print('rejection categories', rejection_categories(data))
         if item['tool'] == 'research_recall' and (review := data.get('last_answer_review')):
             reviews.append(review)
             round_summary = []
@@ -573,6 +627,16 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
         print('tool receipts', dict(receipts))
     if any(p['tool'] not in allowed for p in trace):
         raise AcceptanceError('unexpected tool')
+    if challenge and (interrupt or require_review):
+        print('review generation tokens', validation_review.usage(lab, sum(c['kind'] == 'generate' for c in calls),
+                                                                sum(c['kind'] == 'generate' for c in fresh)))
+    if interrupt:
+        if (names != {MODEL} or any(c.get('agent') != 'research' for c in calls)
+                or [c['kind'] for c in fresh] != ['primary', 'generate', 'generate', 'generate']
+                or result.returncode == 0 or reports or not (lab / 'interrupted.json').is_file()):
+            print('diagnostics', failure_signals(events, result.stderr))
+            raise AcceptanceError('dedicated server interruption not confirmed')
+        return session
     if (names != {MODEL} or any(c.get('agent') != 'research' for c in calls) or not any(c['kind'] == 'primary' for c in fresh)
             or result.returncode or any(e['type'] == 'error' for e in events)):
         print('diagnostics', failure_signals(events, result.stderr))
@@ -587,6 +651,8 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
     if compact_cycle:
         last = reports[-1]
         print('recovery checks', sorted(recalled))
+        if window_cycle:
+            validation_history.check_window(trace, last, window_cycle, COMPACT_FIRST)
         if (last.get('cycle_assistants') != sum(c['kind'] == 'primary' for c in fresh)
                 or last.get('cycle_matching') != last.get('cycle_assistants')
                 or sum(c['kind'] == 'compaction' for c in fresh) != 1
@@ -659,10 +725,13 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
             raise AcceptanceError('synthetic answer failed citation checks')
     if require_review:
         count = sum(c['kind'] == 'generate' for c in fresh)
+        prior = sum(c['kind'] == 'generate' for c in calls) - count if isolated else 0
+        if isolated and (prior != 3 or len(reviews) != 1 or reviews[0].get('resumed_from_round') != 1):
+            raise AcceptanceError('review did not resume the interrupted command')
         if (len(reviews) != 1 or reviews[0].get('status') != 'reviewed' or reviews[0].get('checked_version') != 1
-                or not 1 + int(review_loss) <= count <= 8 or reviews[0].get('calls') != count - int(review_loss)
+                or not 1 + int(review_loss) <= count <= 8 - prior or reviews[0].get('calls') != count - int(review_loss)
                 or reviews[0].get('lost_calls', 0) != int(review_loss)
-                or reviews[0].get('cumulative_calls') != count
+                or reviews[0].get('cumulative_calls') != count + prior
                 or reviews[0].get('selected_id') not in ('C0', 'C1', 'C2', 'C3')
                 or reviews[0].get('verification_passed') is not False):
             raise AcceptanceError('deep review did not complete')
@@ -686,7 +755,7 @@ def run(lab, prompt, session=None, *, require_review=False, require_stats=False,
                 or review.get('selected_checked') is not (selected in checked)):
             raise AcceptanceError('deep review did not complete candidate checks')
         if inspect_stats:
-            check_review_journal(lab, next(iter(ids)), review)
+            check_review_journal(lab, next(iter(ids)), review, challenge=challenge)
     return ids.pop()
 
 
@@ -1062,38 +1131,79 @@ def assay_pair(base, fingerprints):
         raise AcceptanceError('; '.join(failures))
 
 
+def overnight(mode):
+    # Use a dedicated, Git-ignored directory. Never open the real project database,
+    # overwrite a pending study, or infer a session from other archived runs.
+    base = ROOT.parent / 'local-acceptance-overnight'
+    lab = base / 'ResearchLab'
+    print('overnight runner', {name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()[:12]
+                               for name in ('validate_local.py', 'validation_history.py')}, flush=True)
+    if mode == '--overnight-start':
+        if base.exists():
+            raise AcceptanceError('overnight directory already exists; keeping the previous study')
+        base.mkdir()
+        prepare(base, False)
+        print('overnight launch', project_digest(lab)[:12], flush=True)
+        sid = validation_history.revise(lab, run)
+        report(lab, sid)
+        validation_history.freeze(lab, sid)
+        print('overnight checkpoint saved for a later local date')
+        return
+    sid = validation_history.thaw(lab)
+    if (base / 'Ichnia').resolve() != (ROOT.parent / 'Ichnia').resolve():
+        raise AcceptanceError('unexpected upstream directory')
+    validation_history.recover(lab, run, sid)
+    report(lab, sid)
+    (lab / 'overnight.json').rename(lab / 'overnight-completed.json')
+    print('overnight recovery passed')
+
+
+COMPACT_FIRST = ('不联网，不提交。先回读一次，再只读一次 unlinked.txt，只回答已读取。以下为无关占位：'
+                 + 'x' * 1550 + '。约束代号：VIOLET-Q。')
+
+
 def main(mode):
     if mode not in MODES:
         raise AcceptanceError('unknown validation mode')
+    if mode in ('--overnight-start', '--overnight-resume'):
+        return overnight(mode)
     with tempfile.TemporaryDirectory(prefix='local-acceptance-', dir=ROOT.parent) as tmp:
         sources = ('.opencode/plugins/ichnia.js', 'bridge.py', 'measurements.py', 'validate_local.py', '.opencode/agents/research.md', 'validation_fixtures.py')
-        if mode == '--history-synth':
+        if mode in ('--history-synth', '--window-synth'):
             sources += ('validation_history.py',)
+        challenge = mode if mode in validation_review.MODES else None
+        if challenge:
+            sources += ('validation_review.py',)
         fingerprints = {Path(name).name: hashlib.sha256((ROOT / name).read_bytes()).hexdigest()[:12] for name in sources}
         if mode == '--assay-pair':
             return assay_pair(Path(tmp), fingerprints)
         lab = prepare(Path(tmp), mode in ('--two-papers', '--three-papers'), staged=mode == '--three-papers',
-                       queued=mode == '--queued', compact=mode == '--compact',
+                       queued=mode == '--queued', compact=mode == '--compact', window=mode == '--window-synth', challenge=challenge,
                        review_loss=mode == '--deep-loss', clipped=mode == '--large-recovery', control=mode == '--assay-control')
         print('launch sources', mode, fingerprints, 'instrumented project', project_digest(lab)[:12], flush=True)
+        if challenge:
+            report(lab, validation_review.exercise(lab, mode, run))
+            return
         if mode == '--history-synth':
             report(lab, validation_history.exercise(lab, run))
             return
         if mode in ('--assay-synth', '--assay-control'):
             return assay_series(lab, mode)
-        if mode == '--comparison-synth':
+        if mode in ('--comparison-synth', '--comparison-compact'):
+            compact = mode == '--comparison-compact'
+            question = fixtures.COMPACT_QUESTION if compact else fixtures.PAGE_QUESTION
             first = '不联网，不提交。只调用一次 research_recall({})，答目前版本。'
             sid = run(lab, first)
             uri = (lab / '.research' / (sid+'.sqlite3')).as_uri()
             with closing(sqlite3.connect(uri+'?mode=rw', uri=True)) as db:
                 db.row_factory = sqlite3.Row
                 state = fixtures.seed_pages(lab, db, first)
-            run(lab, fixtures.PAGE_QUESTION, sid, check_quotes=1, quote_files=('paper47.md',),
-                verify=lambda _, *args: fixtures.check_pages(state, *args))
+            run(lab, question, sid, check_quotes=1, quote_files=('paper47.md',),
+                verify=lambda _, *args: fixtures.check_pages(state, *args, compact=compact))
             with closing(sqlite3.connect(uri+'?mode=ro', uri=True)) as db:
                 if ([json.loads(r[0]) for r in db.execute('SELECT state FROM versions')] != [state]
                         or db.execute('SELECT count(*) FROM sources').fetchone()[0] != 60
-                        or [r[0] for r in db.execute('SELECT text FROM user_prompts ORDER BY id')] != [first, fixtures.PAGE_QUESTION]):
+                        or [r[0] for r in db.execute('SELECT text FROM user_prompts ORDER BY id')] != [first, question]):
                     raise AcceptanceError('read-only comparison changed research history')
             report(lab, sid)
             return
@@ -1173,16 +1283,16 @@ def main(mode):
                 sid, check_quotes=2, quote_files=('C.pdf', 'A/full.md'), synthesis=True)
             report(lab, sid, scenario='synthesis', previous=first)
             return
-        if mode == '--compact':
+        if mode in ('--compact', '--window-synth'):
             (lab / 'papers' / 'unlinked.txt').write_text('Synthetic marker: ORBIT-Z.', encoding='utf8')
-            first = ('不联网，不提交。先回读一次，再只读一次 unlinked.txt，只回答已读取。以下为无关占位：'
-                     + 'x' * 1550 + '。约束代号：VIOLET-Q。')
-            sid = run(lab, first)
-            questions = [first]
+            sid = run(lab, COMPACT_FIRST)
+            questions = [COMPACT_FIRST]
             for cycle in (1, 2):
-                questions.append(f'第 {cycle} 次恢复。不联网，不提交。仅调用 research_recall，先单独回读最新状态，'
+                window = mode == '--window-synth'
+                questions.append(validation_history.window_question(cycle) if window else
+                                 f'第 {cycle} 次恢复。不联网，不提交。仅调用 research_recall，先单独回读最新状态，'
                                  '再读 observation_id=O1 和 prompt_id=1, offset=1500。只回答材料代号和约束代号。')
-                run(lab, questions[-1], sid, compact_cycle=True)
+                run(lab, questions[-1], sid, compact_cycle=True, window_cycle=cycle if window else 0)
             db = sqlite3.connect(lab / '.research' / (sid+'.sqlite3'))
             try:
                 prompts = [r[0] for r in db.execute('SELECT text FROM user_prompts ORDER BY id')]
@@ -1248,8 +1358,10 @@ def main(mode):
         report(lab, sid, scenario='companion', previous=first)
 
 
-MODES = ('--pilot', '--stats', '--deep', '--deep-loss', '--queued', '--compact', '--resume', '--history-synth', '--large-recovery', '--platform-clip',
-         '--dsers-synth', '--four-synth', '--assay-synth', '--assay-control', '--assay-pair', '--comparison-synth', '--two-papers', '--three-papers')
+MODES = ('--pilot', '--stats', '--deep', '--deep-loss', *validation_review.MODES, '--queued', '--compact', '--resume', '--history-synth',
+         '--overnight-start', '--overnight-resume', '--window-synth', '--large-recovery', '--platform-clip',
+         '--dsers-synth', '--four-synth', '--assay-synth', '--assay-control', '--assay-pair', '--comparison-synth', '--comparison-compact',
+         '--two-papers', '--three-papers')
 
 
 if __name__ == '__main__':

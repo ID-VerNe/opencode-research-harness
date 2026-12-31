@@ -22,7 +22,10 @@ SCHEMA = dict(type='object', additionalProperties=False,
                   'comparator': dict(enum=['<', '<=', '>', '>=', '~', '≈'], type='string'),
                    'replicate_type': dict(enum=['independent', 'technical', 'biological', 'unspecified'], type='string')})
 SCHEMA['properties']['condition']['description'] = '逐字复制实验组或材料名；表格取一个条件单元格。不要包含指标、结果或样本量。'
-SCHEMA['properties']['metric']['description'] = '逐字复制原文中的指标名称，勿翻译或自造缩写。均值、误差、单位另填。'
+SCHEMA['properties']['metric']['description'] = '只照录指标名，勿翻译。正文中紧随指标的 mean、median 等统计词只填入 statistic，不并入 metric 或 condition。'
+SCHEMA['properties']['statistic']['description'] = '按显式标签填写，如均值填 mean，中位数填 median。保留 quote 中的统计词。'
+SCHEMA['properties']['error']['description'] = '± 右侧的误差数值字符串，保留精度，不含 ± 或单位；与 error_type 一起填。'
+SCHEMA['properties']['error_type']['description'] = '标准差填 SD，标准误或 SEM 填 SE。只有 ± 且未定义误差类型时填 unknown。'
 SCHEMA['properties']['n']['description'] = '仅填写 n= 之后或唯一的样本量列中的正整数字符串，不带 n=。'
 SCHEMA['properties']['replicate_type']['description'] = '须有明确重复实验短语或唯一重复类型列。不能从 n、独立性讨论或普通形容词推断。'
 SCHEMA['properties']['limit_definition']['description'] = '只照录紧跟 LOD/LOQ 结果的括号判据（如 S/N = 3、3σ/slope）或同一行 Criterion 列，不能用 statistic 代替。'
@@ -73,6 +76,51 @@ CITATION_NUM = re.compile(r'(?:\b(?:Fig\.?|Figure|Table|Eq\.?|Ref\.?)\s*\d+[A-Za
 
 def labels(text):
     return {k for k, pattern in LABELS.items() if re.search(pattern, text, re.I)}
+
+
+LABEL_ISSUES = {
+    'label_in_metric': 'metric 只留指标名，去掉统计或误差标签。',
+    'label_in_condition': 'condition 只留组别或材料名，去掉统计或误差标签。',
+    'label_in_context': '检查分层字段，去掉其中的统计或误差标签。',
+    'missing_statistic': '漏填 statistic。', 'wrong_statistic': 'statistic 与原文不符。',
+    'missing_error_type': '漏填 error_type。若原文仅有 ± 而未定义类型，填 unknown。', 'wrong_error_type': 'error_type 与原文不符。',
+    'missing_error': '漏填 error，核对 ± 右侧的数值。',
+    'unsupported_statistic': '原文未见所填的统计量标签。',
+    'unsupported_error_type': '原文未定义误差类型时，± 的 error_type 填 unknown。',
+    'ambiguous_statistic': '同一记录中有多个统计量标签，请核对对应关系。',
+    'ambiguous_error_type': '同一记录中有多个误差类型标签，请核对对应关系。',
+}
+
+
+class LabelMismatch(ValueError):
+    def __init__(self, issues):
+        self.issues = issues
+        super().__init__('measurement：' + ''.join(LABEL_ISSUES[i] for i in issues) +
+                         '保留原文 quote；均值或中位数单填 statistic，± 右侧数值填 error，SD 或 SE 填 error_type。'
+                         '只修正错填或缺失的字段，不从 ± 猜类型。')
+
+
+def check_labels(m, explicit, remaining, overlaps):
+    expected = {m.get('statistic'), m.get('error_type')} & LABELS.keys()
+    if explicit == remaining == expected and ('error' in m) == ('error_type' in m):
+        return
+    issues = list(dict.fromkeys(overlaps))
+    for field, group in [('statistic', {'mean', 'median'}), ('error_type', {'SD', 'SE'})]:
+        found = explicit & group
+        if found == expected & group:
+            continue
+        if len(found) > 1:
+            reason = 'ambiguous'
+        elif not found:
+            reason = 'unsupported'
+        else:
+            reason = 'wrong' if field in m else 'missing'
+        issues.append(f'{reason}_{field}')
+    if 'error' in m and 'error_type' not in m and not explicit & {'SD', 'SE'}:
+        issues.append('missing_error_type')
+    if 'error' not in m and ('error_type' in m or explicit & {'SD', 'SE'}):
+        issues.append('missing_error')
+    raise LabelMismatch(issues)
 
 
 def quote_pattern(excerpt):
@@ -492,6 +540,7 @@ def validate(row, source):
             raise ValueError('concentration 需明确标注实验浓度，检测限或定量限数值须紧跟指标，不能互换。')
 
     context_fields = ('condition', 'subject', 'context', 'setting', 'analyte', 'matrix', 'method', 'concentration', 'control')
+    overlaps = []
     if table_mode:
         # A value in a different column cannot supply a named stratum or sample size.
         aliases = {'analyte': ('analyte', '分析物'), 'matrix': ('matrix', '基质'),
@@ -511,21 +560,27 @@ def validate(row, source):
                 fields = [i for i, h in enumerate(headers) if h.casefold() not in (*SAMPLE_COLUMNS, *REPLICATE_COLUMNS, *CRITERION_COLUMNS)]
             if len(named) > 1 or not any(i != col and row_cells[i] == ' '.join(m[k].split()) for i in fields):
                 raise ValueError(f'{k} 必须在本行对应的条件列中出现。')
-        explicit = labels(target_cell) | labels(header_cell)
+        explicit = remaining = labels(target_cell) | labels(header_cell)
     else:
-        explicit = labels(q)
-        for k in ('condition', 'metric'):
-            q, count = re.subn(literal(m[k]), ' ', q)
-            if count < 1:
+        explicit = remaining = labels(q)
+        for k in ('condition', 'metric', *context_fields[1:]):
+            if k not in m:
+                continue
+            core = k in ('condition', 'metric')
+            if not core and re.search(r'±|\bn\s*=|[<>≤≥≈~∼]', m[k], re.I):
+                raise ValueError(f'{k} 不应包含误差或样本量。')
+            pattern = literal(m[k])
+            # A stratum may repeat the condition; the condition and metric must be distinct.
+            if not core and not re.search(pattern, context_text):
                 raise ValueError(f'{k} 必须在该条原文中出现。')
-        for k in context_fields[1:]:
-            if k in m:
-                if re.search(r'±|\bn\s*=|[<>≤≥≈~∼]', m[k], re.I):
-                    raise ValueError(f'{k} 不应包含误差或样本量。')
-                if re.search(literal(m[k]), context_text):
-                    q = re.sub(literal(m[k]), ' ', q)
-                else:
-                    raise ValueError(f'{k} 必须在该条原文中出现。')
+            q, count = re.subn(pattern, ' ', q)
+            if core and not count:
+                raise ValueError(f'{k} 必须在该条原文中出现。')
+            if count:
+                after = labels(q)
+                if remaining != after:
+                    overlaps.append('label_in_' + (k if core else 'context'))
+                remaining = after
 
     if inferred:
         # Inferred values still require valid numeric/unit syntax and provenance,
@@ -537,9 +592,7 @@ def validate(row, source):
     stat = m.get('statistic')
     if stat in EXTRA_STAT_LABELS and not re.search(EXTRA_STAT_LABELS[stat], full_text):
         raise ValueError(f'statistic={stat} 须在原文中有显式统计量标注。')
-    expected = {m[k] for k in ('statistic', 'error_type') if k in m and m[k] in LABELS} - {'unknown'}
-    if explicit != expected or (not table_mode and labels(q) != expected):
-        raise ValueError('均值、中位数、SD、SE 必须与原文显式标签一致，不能从 ± 猜测。')
+    check_labels(m, explicit, remaining, overlaps)
 
     if 'n' in m:
         if not re.fullmatch('[1-9][0-9]*', m['n']):
@@ -599,8 +652,8 @@ def validate(row, source):
                 ctx.prec = 220
                 if (Decimal(a)*100/Decimal(b)).quantize(value, rounding=ROUND_HALF_UP) != value:
                     raise ValueError('按给定小数位四舍五入，百分比与分子/分母不一致。保留原报告差异并人工复核。')
-        if ('error' in m) != ('error_type' in m) or (calc and ('error' in m or 'statistic' in m)):
-            raise ValueError('± 误差须给出 error 和 error_type，不得附在计算比例上。')
+        if calc and ('error' in m or 'statistic' in m):
+            raise ValueError('± 误差和统计量不得附在计算比例上。')
         if not calc:
             term = re.escape(' '.join(m['value'].split()))
             if 'comparator' in m:

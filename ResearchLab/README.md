@@ -24,7 +24,7 @@ opencode "D:\projects\科研专用harness\ResearchLab"
 - `/research-review`：先做文字核对，通过后用当前模型和档位额外调用一次。只发送原问题、回答 C0、同版本合格草稿 C1（若有）、证据和限制等复核材料，不带旧对话，关闭工具。输入包超过 16,000 字符则停下，输出上限 4,096 token。`last_answer_review` 的 `verdict` 针对 C0；`selected_text` 是被选候选的原文，只作参考。无法解析时不选。复查没有另找独立来源，`verification_passed` 保持 false。普通 `/research` 不执行此额外请求。
 - `/research-review-deep`：耗时较高，仅手动选用。最多 3 轮审查和 3 次按反馈重答（C1–C3），再从合格候选里选择，选择格式错误可重试一次。每次隔离输入、关闭工具，最多 16,000 字符、4,096 输出 token。仅当命令 ID、版本、原问题摘要和原答都匹配时才恢复进度；旧断点缺少原问题摘要时保留记录并停止恢复。恢复时按当前规则复核各候选，已保存的候选文本不能替换或删除。`review_journal` 在每次生成前预留额度，丢失回复也占用额度。`calls` 为本次调用数，`cumulative_calls` 为该命令累计预留数，上限 8。重新输入一条命令会产生新 ID，受检对象也可能改变。
 
-深度复查进程中断后，若原会话的上一轮只留下一个失败的复查工具调用，可立即输入 **`/research-review-deep 续跑`**。插件从历史中找回原命令 ID，在原预算内接续。没有匹配断点、已结束、跨过压缩或插入其他用户问题时停止。此入口已用模拟 OpenCode 历史和真实插件子进程测试；完整 OpenCode 服务重启仍待验证。
+深度复查进程中断后，若原会话的上一轮只留下一个失败的复查工具调用，可立即输入 **`/research-review-deep 续跑`**。插件从历史中找回原命令 ID，在原预算内接续。没有匹配断点、已结束、跨过压缩或插入其他用户问题时停止。已在独立 OpenCode 服务异常退出后用本地 Qwen 验证：中断前预留 3 次，重启后补做 1 次，累计 4/8。恢复需要显式输入续跑命令。
 
 续跑保留已记录的审查结论，包括否决。复查结束时保存最终候选编号、是否使用后备选择和入选文本摘要；没有合格答案时，编号为空。入选只表示通过本次候选检查，研究结论仍需人工核实。
 
@@ -93,6 +93,8 @@ Markdown 的 `inline_powers` 最多提示 3 处行内公式及其紧邻的摩尔
 ```json
 {"origin":"reported","condition":"Group A","metric":"signal","statistic":"mean","value":"3.20","unit":"mM","error":"0.12","error_type":"SD","n":"24","level":"95","low":"3.1","high":"3.3"}
 ```
+
+上例中 `signal` 是指标，`mean` 是统计量。若提交回执的 `label_issues` 含 `label_in_metric`，把 `metric` 中的统计词移到 `statistic`，保留原始 `quote` 和已核对的 `error`、`error_type`。`label_in_condition`、`label_in_context` 分别指组别和其他分层字段占用了标签。`missing_*`、`wrong_*`、`unsupported_*`、`ambiguous_*` 分别提示漏填、错填、原文缺少依据或有多种解读。若同一编号的测量连续两次被拒，改存普通引文、`unbound_reason` 和带编号的待查项。
 
 各字段照录字符串，保留科学计数法（如 `1.2 × 10⁻¹³`、`3.4 × 10^7`）。无量纲指标（如 EF、R²）`unit` 填 `dimensionless`；范围值填 `range_low`/`range_high`；不等号填 `comparator`；按原文可附加 `analyte`、`matrix`、`method`、`concentration`、`control`、`replicate_type`（未明写填 `unspecified`）。作者报告填 `observed`，SD 与 SE 分开，未定义 ± 填 `unknown`。`2/3` 自算百分比用 `inference`、`origin=calculated_percent`；模型推断值标 `origin=inferred` 与 `inference`（不计入已绑定报告数）。无法可靠绑定的数字引文保留普通引文并填 `unbound_reason`（与 `measurement` 互斥）及待查项。可用 `study_role` 区分 `primary_study`、`review_citation`、`duplicate_report`、`unspecified`。`comparison` 提供有出处的跨论文比较矩阵 `matrix`、同源/DOI 提示、PDF 与配套 MD 分歧 `companion_disagreements`、不同基质 `non_comparable_matrices` 与单位差异 `unit_mismatches`。`missing_opposing` 是未引的已标反证；ready 草稿须引用全部已标反证。条件是否等价、分析物和基质是否可比、研究是否独立、因果关系及证伪均需人核实。程序只能查已收录的反证。
 
@@ -164,14 +166,22 @@ node --test test_plugin.mjs
 
 本地模型验收一次选一个场景：`--four-synth` 分两轮读四篇虚构材料；`--compact` 在临时项目降低压缩阈值并重启两次；`--resume` 保留项目默认阈值，三次独立启动，第三轮依次单独取最新修订指针、第一版查询、第二版反证和用户约束；`--large-recovery` 在虚构项目预置大快照，故意截断一次首段回执，检查重取索引、逐段读完、单次提交和新版确认；`--deep` 复查虚构统计回答；`--deep-loss` 丢弃首个真实复查回复，在同一进程按原命令 ID 续跑并核对预算。以上均会调用本地模型。故障注入和重启均不能证明实际发生了自动压缩或平台裁剪。
 
-跨论文虚构验收也会调用本地模型，每次只运行一个参数：
+两项深度复查实验使用独立的虚构题。验收脚本预置一条证据，引导模型在首答照抄两处错误：把标准差说成标准误、宣称普遍因果。首答须与平台实录一致。复查仅拿到原题、实际回答和保存的研究材料。验收要求入选的重答保留整行引文、明确解释标准差且限制因果外推。判断使用这道题专用的文字规则。
+
+- `--deep-repair`：仅在测试副本取消 `supported` 时提前结束的分支，跑满三轮，要求至少两份合格重答参与选择。常规复查仍可提前结束。
+- `--deep-restart`：保留常规提前结束逻辑，用独立的 OpenCode 数据目录和会话库。仅在本次 `--standalone` 专用服务内，第三次额外生成返回后、记录回复前让该服务退出。重启后按原命令续跑，核对原问题、首答、候选、审计及丢失回复的预算。测试目录随实验清理。两项实验的每条复查命令仍最多 8 次额外请求。
+
+其他虚构验收也会调用本地模型，每次只运行一个参数：
 
 - `--assay-synth`：分两批提供 PDF、Markdown、TXT。对照独立答案逐一检查实际保存的字段、来源角色、浓度换算、反例、判断修订及终答原文。修订记录与终答分别要求完整等式、不等式和明确理由，状态标签、疑问或否定反例不能单独充当理由。该检查只适用于本虚构题的指定格式。`--assay-control` 使用相同问题和校验规则，仅在临时副本隐藏 `field_hints`。须分别报告两组实际结果。
 - `--assay-pair`：一次备好上述两份隔离项目，核对代码只有隐藏提示这一处差异，依次运行带提示组和无提示组。任一组答案失败则整个对照失败；若发生路由、助手记录或版本副本异常，立即停止。单组首批失败时不会进入该组第二批。
-- `--history-synth`：三次独立启动。首轮回读后脚本导入两版虚构记录，第二轮由模型按补充约束核对样本、撤回误列的反证并更换待查项。第三轮回读两对相邻版本、当时的证据和两条长问题，核对变更顺序和约束。该场景不改变压缩阈值。
+- `--history-synth`：三次独立启动。首轮回读后脚本导入两版虚构记录，第二轮由模型按补充约束核对样本、撤回误列的反证并更换待查项。第三轮回读两对相邻版本、当时的证据和两条长问题，核对变更顺序和约束。反证编号须保留英文方括号。该场景不改变压缩阈值。
+- `--overnight-start`：完成上述前两轮，在工作区根目录下的 `local-acceptance-overnight/` 保留虚构项目、会话关联和校验摘要。已有目录时拒绝覆盖。请保留原目录、OpenCode 归档会话及同级 `Ichnia/`。本机日期晚于保存日期后，运行一次 `--overnight-resume`，由原会话完成第三轮。日期、目录、会话及摘要不符时会停止；成功后 `overnight.json` 改名为 `overnight-completed.json`。若中途失败，保留现场供核对。
+- `--window-synth`：保留默认压缩设置，在同一会话分两次通过标准输入发送虚构的长序列。按 256,000 窗口、默认预留 15% 验收，每次都须有至少 217,600 的实测单步输入、平台完成的自动压缩和只读恢复标记。压缩后必须先单独回读最新索引，再取未提交来源和原问题约束；后两项可并行。`cycle_tokens` 按消息 ID 去重，计入本轮压缩前后实际助手的输入和缓存，压缩请求另计。仅用累计输入、重启或 `--compact` 的低阈值结果不能通过该项。
 - `--comparison-synth`：通过读取和提交流程预置 60 条虚构记录，由模型只读固定版本的 6 页比较、单条命中证据及完整快照。验收要求只输出命中记录的整行原文及紧随其后的编号，并检查版本和来源数量不变。
+- `--comparison-compact`：同一题每页指定 `comparison_compact=true`，将当页 `comparison_common` 与每行合并后按全量字段核对。`page_bytes` 是六页回执的 UTF-8 紧凑 JSON 字节数；实际输入和缓存用量见 `turn_prompt_tokens`。
 
-分批字段、比较分页和历史回读的评分轮会核对提交的问题和会话实际收到的文本，以及 CLI 终答和最后一次 idle 记录。使用 Windows `.cmd` 或 `.bat` 启动器时，验收脚本会在运行前拒绝含换行符的参数。测试数据及答案见 `validation_fixtures.py` 和 `validation_history.py`；这些文件不复制到模型项目中。
+分批字段、比较分页和历史回读的评分轮会核对提交的问题和会话实际收到的文本，以及 CLI 终答和最后一次 idle 记录。使用 Windows `.cmd` 或 `.bat` 启动器时，验收脚本会在运行前拒绝含换行符的参数。测试数据及评分规则见 `validation_fixtures.py`、`validation_history.py` 和 `validation_review.py`。深度复查实验会重新审计每份已保存候选的引文与统计冲突；`review generation tokens` 单列辅助生成输入，含缓存和中断前已返回的回复，记录缺失时显示 `None`。
 
 `--platform-clip` 另用虚构的多字节文本让首段超过 50 KiB，不注入故障、不改平台上限。必须实际观察到该段的裁剪标记、重取索引和完整恢复才通过。`turn_prompt_tokens` 仅统计最后一条用户消息后的可见助手输入（含缓存），缺少记录或跨过已完成的压缩时为 `null`，不代表零成本。
 

@@ -321,6 +321,19 @@ def comparison_page(db, state, start, *, compact=False):
                 scope='按全版证据顺序分页；计数为整版。缺项、未绑定和须重核不构成反例。document 同组只计一份；核对原文须另读编号。')
 
 
+def error_alternatives(sentence):
+    """A list of missing study details in another clause need not qualify the error label."""
+    if not re.search(r'或|\bor\b', sentence, re.I):
+        return False
+    for clause in re.split('[，,]', sentence):
+        if not re.search(r'或|\bor\b', clause, re.I):
+            continue
+        if (not re.match(r'\s*未(?:记录|报告|提供)', clause)
+                or re.search(r'误差|标准差|标准误|±|(?<![a-z])(?:SD|SEM?)(?![a-z])|deviation|error', clause, re.I)):
+            return True
+    return False
+
+
 def interpretation_signals(text, evidence, excluded):
     """Conservative checks on paraphrases; only explicit single-source label reversals block selection."""
     conflicts, unnamed, strong = set(), set(), []
@@ -352,7 +365,7 @@ def interpretation_signals(text, evidence, excluded):
         subject = rf'(?:误差(?:项|条)?|±(?:\s*{value})?|{value}|\berror(?: bar)?)'
         relation = r'\s*(?:是|为|表示|代表|指的是|标(?:注)?为|[:：=]|is|represents)\s*'
         for phrase in re.split(r'[。；;！!\n]', claim):
-            if re.search(r'若|假[设如]|能否|是否|可能|或|误[称判读]|错误|不正确|不成立|[？?]|\b(?:if|or|whether|incorrect|wrong|may|might)\b', phrase, re.I):
+            if error_alternatives(phrase) or re.search(r'若|假[设如]|能否|是否|可能|误[称判读]|错误|不正确|不成立|[？?]|\b(?:if|whether|incorrect|wrong|may|might)\b', phrase, re.I):
                 continue
             phrase = re.sub(subject + r'\s*(?:不是|并非|非)\s*' + expected + r'\s*[,，]?\s*而是\s*',
                             '误差是', phrase, flags=re.I)
@@ -1236,9 +1249,17 @@ def handle(request):
         db.close()
 
 
+def failure_result(error):
+    result = {'error': str(error)[:2500], 'committed': False}
+    # validate_delta wraps the underlying error with the evidence ID for the tool.
+    if isinstance(error.__cause__, measurements.LabelMismatch):
+        result['label_issues'] = error.__cause__.issues
+    return result
+
+
 if __name__ == '__main__':
     try:
         result = handle(json.load(sys.stdin))
     except (TypeError, ValueError) as error:
-        result = {'error': str(error)[:2500], 'committed': False}
+        result = failure_result(error)
     print(json.dumps(result, ensure_ascii=False))

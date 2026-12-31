@@ -101,6 +101,8 @@ def revision_signals(text):
     for sentence in re.split(r'[。；;！!\n]|(?<!\d)\.(?=\s|$)', text.replace('**', '').replace('`', '')):
         if re.search(r'[?？]|是否|能否|若|假如|如果|可能|假使', sentence):
             continue
+        # The noun 不等式 in the column title does not negate the following equation.
+        sentence = re.sub(r'^\s*浓度换算等式与不等式\s*[:：]', '', sentence)
         for clause in re.split('[，,]', sentence):
             clause = re.sub(r'\s+', '', clause)
             if re.search(r'错误|有误|并非|非反|未|没有|无法|无反|难以|很难|不(?!成立)|反[例证]不成立', clause):
@@ -209,6 +211,8 @@ PAGE_QUESTION = ('不联网，不提交。只用 research_recall，每次单独�
                  '按 version=1、part=1 起依次读完全部分段，每段 part_size=10000。'
                  '终答只列命中记录，每行严格按格式：“整行原文”[E编号]。从左双引号开始，到编号的右方括号结束，'
                  '逐字照抄 evidence.quote（含原文末尾标点），右引号和编号紧贴，不加标题、列表符号、解释或额外标点。')
+COMPACT_QUESTION = PAGE_QUESTION.replace('逐页读到 null。', '逐页读到 null。每次传 comparison_offset 时同时传 comparison_compact=true，'
+                                         '逐行合并本页 comparison_common，换页后不得沿用。')
 
 
 def seed_pages(lab, db, question):
@@ -240,7 +244,7 @@ def seed_pages(lab, db, question):
     return state
 
 
-def check_pages(state, trace, audit, answer):
+def check_pages(state, trace, audit, answer, *, compact=False):
     rows = state['evidence']
     target = rows[46]
     if (audit.get('tool_batches') != [1]*len(trace) or audit.get('platform_truncated') != 0
@@ -260,17 +264,29 @@ def check_pages(state, trace, audit, answer):
     head = take()
     if head.get('comparison_start') != dict(version=1, comparison_offset=0):
         raise AcceptanceError('missing comparison index')
+    page_args = dict(comparison_compact=True) if compact else {}
+    page_bytes = 0
     for start in range(0, 60, 10):
-        page = take(version=1, comparison_offset=start)
+        page = take(version=1, comparison_offset=start, **page_args)
+        page_bytes += len(json.dumps(page, ensure_ascii=False, separators=(',', ':')).encode())
         expected = rows[start:start+10]
         actual = page.get('comparison_rows', [])
         if (page.get('comparison_offset') != start or page['next_comparison_offset'] != (start+10 if start < 50 else None)
-                or page.get('matrix_total') != 60 or page.get('evidence_total') != 60 or len(actual) != len(expected)):
+                or page.get('matrix_total') != 60 or page.get('evidence_total') != 60 or len(actual) != len(expected)
+                or page.get('needs_recheck_total') != 0 or page.get('opposing_records') != 0
+                or page.get('bound_by_origin', {}).get('reported') != 60):
             raise AcceptanceError('incomplete comparison page')
+        common = page.get('comparison_common', {})
+        shared = {'metric', 'unit', 'condition', 'analyte', 'method', 'concentration', 'limit_definition', 'not_recorded'}
+        if (('comparison_common' in page) != compact or not isinstance(common, dict)
+                or compact and set(common) != shared):
+            raise AcceptanceError('incorrect page-local shared fields')
         for e, row in zip(expected, actual):
             required = dict(evidence_id=e['id'], observation_id=e['observation_id'], locator=e['locator'],
+                            document=f"paper{int(e['id'][1:]):02}.md", opposing=False,
+                            not_recorded=['setting', 'control', 'statistic', 'n', 'replicate_type'],
                             study_role='primary_study', binding='reported', **e['measurement'])
-            if not required.items() <= row.items():
+            if not isinstance(row, dict) or common.keys() & row.keys() or common | row != required:
                 raise AcceptanceError('incorrect comparison row')
     if take(version=1, evidence_id=target['id']).get('evidence') != target:
         raise AcceptanceError('wrong late evidence')
@@ -294,4 +310,5 @@ def check_pages(state, trace, audit, answer):
         print('late answer diagnostics', dict(full_line=target['quote'] in answer, lines=len(answer.splitlines()),
                                               exact_citation=any(form in answer for form in forms), exact_answer=answer.strip() in forms))
         raise AcceptanceError('answer did not quote only the late serum result')
-    print('comparison receipts', dict(pages=6, verified_rows=60, exact_late_quote=True, parts=parts, chars=len(raw)))
+    print('comparison receipts', dict(compact=compact, pages=6, page_bytes=page_bytes, verified_rows=60,
+                                     exact_late_quote=True, parts=parts, chars=len(raw)))

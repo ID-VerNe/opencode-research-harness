@@ -428,6 +428,36 @@ test('use measured input including cache, clear it on compaction and recover the
   assert.deepEqual(recovery.user_revisions, [{ version: 1, prompt_id: 2, text: revised.text }])
 })
 
+test('statistics rejection identifies the field and keeps the twice-rejected evidence fallback', async () => {
+  const id = 'ses_label_overlap'
+  const record = (name, data) => ({ type: 'assistant', agent: 'research', model, finish: 'tool-calls', content: [
+    { type: 'tool', name, state: { status: 'completed', content: [{ type: 'text', text: JSON.stringify(data) }] } },
+  ] })
+  const messages = [{ type: 'user', text: '核对统计词。' }, record('research_recall', await run('research_recall', {}, id))]
+  transcripts.set(id, messages)
+  await writeFile(join(root, 'papers', 'labels.txt'), 'Group A signal mean 3.20 ± 0.12 mM (SD) n=24')
+  const src = await run('research_paper', { file: 'labels.txt' }, id)
+  messages.push(record('research_paper', src))
+  const measurement = { ...src.field_hints[0].measurement, metric: 'signal mean' }
+  const evidence = { id: 'E1', claim: '组内统计', kind: 'observed', observation_id: src.observation_id,
+    url: '', locator: src.locator, quote: src.content, measurement }
+  const submit = () => run('commit_research_state', { base_version: 0, patch: {
+    requirements: { add: [{ id: 'R1', status: 'supported', condition: '组内统计', evidence: ['E1'] }] },
+    evidence: { add: [evidence] },
+  } }, id)
+  const first = await submit()
+  assert.deepEqual(first.label_issues, ['label_in_metric'])
+  assert.match(first.error, /^E1: measurement.*metric.*statistic/)
+  assert.doesNotMatch(first.next, /unbound_reason/)
+  messages.push(record('commit_research_state', first))
+  const second = await submit()
+  assert.deepEqual(second.label_issues, first.label_issues)
+  assert.match(second.next, /E1 .*unbound_reason/)
+  assert.equal((await run('research_recall', {}, id)).base_version, 0)
+  measurement.metric = 'signal'
+  assert.equal((await submit()).committed, true)
+})
+
 test('a killed review process resumes the same command with its existing candidate and reserved budget', async () => {
   const id = 'ses_restart_review'
   const initial = { type: 'user', text: '只核对误差类型。' }

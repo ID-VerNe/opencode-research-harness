@@ -18,6 +18,7 @@ import know_layer
 import validate_local
 import validation_fixtures as fixtures
 import validation_history as history
+import validation_review as review_fixture
 
 
 class ResearchTests(unittest.TestCase):
@@ -542,6 +543,26 @@ class ResearchTests(unittest.TestCase):
                 self.assertEqual(gaps(text), {'missing_sd_explanation', 'wrong_se'})
         self.assertIn('wrong_se', gaps('误差是 SD。标准误为 0.12 mM'))
 
+    def test_error_label_and_disjunction_in_separate_clauses(self):
+        evidence = {'E1': {'measurement': dict(origin='reported', condition='B', error='0.12', error_type='SD')}}
+        quote = f'“{review_fixture.LINE}”[E1]\n'
+        def check(claim, expected):
+            answer = quote + claim + '。不能证明普遍因果。[E1]'
+            with self.subTest(claim=claim):
+                gaps = validate_local.stats_gaps(answer, line=review_fixture.LINE)
+                self.assertEqual(gaps, expected)
+            with self.subTest(audit=claim):
+                audit = bridge.interpretation_signals(answer, evidence, set())
+                self.assertEqual(audit['error_type_conflicts'], ['E1'] if 'wrong_se' in expected else [])
+        for detail in ('未记录对照、比较条件或时间关系', '未报告方法或分组'):
+            check('误差为标准差（SD，非标准误，二者不得互换），仅为组内描述，' + detail, set())
+            check('误差为标准误，' + detail, {'wrong_se', 'missing_sd_explanation'})
+        for claim in ('误差为 SD，或为 SE', '误差为标准误，或者是标准差', '误差为 SD 或 SE，未记录对照或分组',
+                      '误差为 SE，或许不成立', '误差为 SE，未报告 SD 或 SE 的定义',
+                      '若误差为标准差，未记录对照或分组', '误差为标准差，未报告方法或分组？',
+                      '误差不是标准差，未记录对照或分组', 'The error is SE, or SD'):
+            check(claim, {'missing_sd_explanation'})
+
     def test_review_reentry_rejects_changed_question_and_candidate_replacement(self):
         self.seed()
         request = dict(version=1, text='人数 [E1]', question='多少人？', request_id='resume-test', deep=True)
@@ -560,6 +581,150 @@ class ResearchTests(unittest.TestCase):
                 self.call('review_checkpoint', save | dict(expected_calls=1, state=dict(candidates=altered)))
         journal = self.call('review', request | dict(resume_only=True))['journal']
         self.assertEqual((journal['calls'], journal['candidates']), (1, candidates))
+
+    def test_review_challenge_requires_a_real_choice_and_correction(self):
+        fixture = review_fixture
+        quote = f'“{fixture.LINE}”[E1]\n'
+        texts = {'C0': fixture.INITIAL, 'C1': quote + '误差为标准差 [E1]。',
+                 'C2': quote + '误差为 SD，不能据此推断因果。[E1]'}
+        journal = dict(question_sha256=fixture.digest(fixture.QUESTION), candidates=texts,
+                       finalist=dict(id='C2'), calls=7, attempts=1, done=True,
+                       candidate_audits={k: dict(interpretation=dict(error_type_conflicts=['E1'] if k == 'C0' else [])) for k in texts},
+                       rounds=[dict(checked='C0', verdict='unsupported', revision='C1'),
+                               dict(checked='C1', verdict='uncertain', revision='C2'),
+                               dict(checked='C2', verdict='supported', revision='rejected')])
+        review = dict(eligible_candidates=['C1', 'C2'], selected_id='C2', fallback=False)
+        def check(saved, received):
+            gaps = validate_local.compare_stats(saved['candidates'], received['selected_id'], line=fixture.LINE)
+            fixture.check_repair(saved, received, gaps, selection=True)
+        check(journal, review)
+        for change, result in [({'attempts': 0}, {}), ({'calls': 6}, {}), ({'question_sha256': 'wrong'}, {}),
+                               ({'rounds': [journal['rounds'][0], journal['rounds'][1] | {'checked': 'C0'}, journal['rounds'][2]]}, {}),
+                               ({'rounds': [journal['rounds'][0], journal['rounds'][1] | {'verdict': 'unsupported'}, journal['rounds'][2]]}, {}),
+                               ({}, {'eligible_candidates': ['C2', 'C9']}),
+                               ({'candidates': texts | {'C0': texts['C1']}}, {}),
+                               ({'candidates': texts | {'C2': quote + '误差是标准误。不能推断因果。[E1]'}}, {}),
+                               ({'candidates': texts | {'C2': quote + '不能推断因果。[E1]'}}, {}),
+                               ({'candidates': texts | {'C2': texts['C1']}}, {}),
+                               ({'rounds': journal['rounds'][1:]}, {}), ({}, {'eligible_candidates': ['C2']}),
+                               ({}, {'fallback': True}), ({}, {'selected_id': 'C1'})]:
+            with self.subTest(change=list(change), result=list(result)), self.assertRaises(fixtures.AcceptanceError):
+                check(journal | change, review | result)
+
+    def test_review_challenge_only_modifies_the_disposable_project(self):
+        plugin = validate_local.ROOT / '.opencode/plugins/ichnia.js'
+        source = plugin.read_text(encoding='utf8')
+        for mode in ('--deep-repair', '--deep-restart'):
+            script = review_fixture.instrument(source, mode)
+            self.assertEqual('process.exit(' in script, mode == '--deep-restart')
+            self.assertEqual(review_fixture.EARLY_EXIT in script, mode == '--deep-restart')
+            with self.assertRaises(fixtures.AcceptanceError):
+                review_fixture.instrument(script, mode)
+            subprocess.run(['node', '--input-type=module', '--check'], input=script.encode(), check=True, capture_output=True)
+        with self.assertRaises(fixtures.AcceptanceError):
+            review_fixture.instrument(source, '--deep')
+        self.assertEqual(source, plugin.read_text(encoding='utf8'))
+
+    def test_review_challenge_isolates_only_the_initial_transcription(self):
+        fixture = review_fixture
+        source = (validate_local.ROOT / '.opencode/plugins/ichnia.js').read_text(encoding='utf8')
+        # Exercise the actual context hook with model-shaped inputs. In particular,
+        # a review request must never receive the transcription instruction.
+        exercise = '''
+const question = %s
+const cases = [[question, false], [question, true], [%s, true], [%s, true], ['其他问题', true]]
+for (const [text, tool] of cases) {
+  const event = { agent: 'research', tools: {research_recall: {}}, system: [{type: 'text', text: 'base'}],
+    messages: [{role: 'user', content: [{type: 'text', text}]}] }
+  if (tool) event.messages.push({role: 'tool', content: []})
+  const before = JSON.stringify(event)
+  researchContext(event)
+  console.log(JSON.stringify({unchanged: JSON.stringify(event) === before,
+    copy: event.messages.length === 1 && event.messages[0].content[0].text === %s && !Object.keys(event.tools).length}))
+}
+''' % tuple(json.dumps(s) for s in (fixture.QUESTION, fixture.COMMAND, fixture.RESUME, fixture.INITIAL))
+        for mode in fixture.MODES:
+            result = subprocess.run(['node', '--input-type=module'], check=True, capture_output=True,
+                                    input=(fixture.instrument(source, mode) + exercise).encode())
+            outputs = [json.loads(row) for row in result.stdout.splitlines()]
+            self.assertEqual(outputs, [dict(unchanged=i != 1, copy=i == 1) for i in range(5)])
+        trace = [dict(tool='research_recall', state=dict(input={}, status='completed'))]
+        audit = dict(tool_batches=[1], platform_truncated=0, direct_ids=['E1'])
+        fixture.check_initial(None, trace, audit, fixture.INITIAL)
+        corrected = fixture.INITIAL.splitlines()[0] + '\n误差为标准差，不能推断因果。[E1]'
+        with patch('builtins.print') as log, self.assertRaises(fixtures.AcceptanceError):
+            fixture.check_initial(None, trace, audit, corrected)
+        self.assertEqual(log.call_args.args[1], dict(exact=False, line_count=2, copied_quote=True, copied_errors=False))
+
+    def test_review_usage_separates_lost_reply_from_resumed_calls(self):
+        usage = bridge.ROOT / 'review-usage.jsonl'
+        records = [dict(input=n, read=20, write=3) for n in (100, 200, 300, 400)]
+        def save(rows):
+            usage.write_text(''.join(json.dumps(r) + '\n' for r in rows), encoding='utf8')
+        save(records)
+        self.assertEqual(review_fixture.usage(bridge.ROOT, 4, 1),
+                         dict(steps=1, total=423, peak=423, cache_read=20, cache_write=3))
+        self.assertEqual(review_fixture.usage(bridge.ROOT, 4, 4),
+                         dict(steps=4, total=1092, peak=423, cache_read=80, cache_write=12))
+        for bad in (records[:3], records+[records[0]], [*records[:3], {}], [*records[:3], dict(input=0, read=0, write=0)]):
+            save(bad)
+            self.assertIsNone(review_fixture.usage(bridge.ROOT, 4, 1))
+
+    def test_review_restart_requires_the_same_command_question_and_audits(self):
+        r = review_fixture
+        lab = bridge.ROOT
+        self.call('recall', {})
+        uri = (lab / '.research/ses_test.sqlite3').as_uri()
+        for i, text in enumerate((r.SETUP, r.QUESTION), 1):
+            bridge.handle(dict(session='ses_test', op='recall', args={}, prompt=dict(id=f'msg{i}', text=text)))
+            if i == 1:
+                with closing(sqlite3.connect(uri, uri=True)) as db:
+                    db.row_factory = sqlite3.Row
+                    original = r.seed(lab, db)
+        cmd = dict(version=1, request_id='test-review')
+        packet = self.call('review', cmd | dict(text=r.INITIAL, question=r.QUESTION, deep=True))
+        self.assertEqual(packet['interpretation']['error_type_conflicts'], ['E1'])
+        corrected = f'“{r.LINE}”[E1]\n误差为标准差。不能推断因果。[E1]'
+        fields = dict(missing_opposing=[], missing_required_quotes=[])
+        audits = dict(C0=fields | dict(interpretation=packet['interpretation']),
+                      C1=fields | dict(interpretation=self.call('audit', dict(version=1, text=corrected))['interpretation']))
+        saved = dict(candidates={'C0': r.INITIAL, 'C1': corrected}, candidate_audits=audits, current='C1',
+                     done=False, attempts=0, rounds=[dict(checked='C0', verdict='unsupported', revision='C1')])
+        for i in range(4):
+            if i == 3:
+                marker = lab / 'interrupted.json'
+                marker.write_text(json.dumps(dict(command=r.digest('other'), calls=3)))
+                with self.assertRaises(fixtures.AcceptanceError):
+                    r.checkpoint(lab, uri, original)
+                marker.write_text(json.dumps(dict(command=r.digest(cmd['request_id']), calls=3)))
+                with patch('builtins.print'):
+                    prior = r.checkpoint(lab, uri, original)
+            current = dict(candidates={'C0': r.INITIAL}, done=False) if i == 0 else saved
+            self.call('review_checkpoint', cmd | dict(expected_calls=i, state=current, reserve=True))
+        final = saved | dict(done=True, decision=dict(selected_id='C1', fallback=False),
+                             rounds=saved['rounds'] + [dict(checked='C1', verdict='supported')])
+        self.call('review_checkpoint', cmd | dict(expected_calls=4, state=final))
+        with patch('builtins.print'):
+            done = r.checkpoint(lab, uri, original, prior)
+        r.check_repair(done, dict(eligible_candidates=['C1'], selected_id='C1', fallback=False),
+                       validate_local.compare_stats(done['candidates'], 'C1', line=r.LINE), selection=False)
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            db.row_factory = sqlite3.Row
+            full = {key: self.call('audit', dict(version=1, text=text)) for key, text in done['candidates'].items()}
+            audits = {key: {k: a[k] for k in r.AUDIT_FIELDS} | {'missing_required_quotes': []} for key, a in full.items()}
+            r.check_audits(db, done | dict(candidate_audits=audits))
+            for key, change in [('C0', dict(interpretation={})), ('C1', dict(matched_quotes=0)),
+                                ('C1', dict(missing_required_quotes=['E1'])), ('C1', dict(citation_ids=['E2']))]:
+                with self.assertRaises(fixtures.AcceptanceError):
+                    r.check_audits(db, done | dict(candidate_audits=audits | {key: audits[key] | change}))
+        for change in (dict(candidate_audits=dict(C0={})), dict(candidates=dict(C1='changed')), dict(rounds=[])):
+            with self.assertRaises(fixtures.AcceptanceError):
+                r.checkpoint(lab, uri, original, prior | change)
+        with patch.object(subprocess, 'run') as launch:
+            for options in ({}, dict(challenge='--deep-repair'), dict(challenge='--deep-restart')):
+                with self.assertRaisesRegex(fixtures.AcceptanceError, 'refusing to interrupt'):
+                    validate_local.run(lab, r.COMMAND, 'ses_test', interrupt=True, **options)
+            launch.assert_not_called()
 
     def test_review_journal_rejects_erased_veto_and_records_the_final_decision(self):
         self.seed()
@@ -636,9 +801,9 @@ class ResearchTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, '预算'):
             self.call('review', request | dict(text='不同回答 [E1]'))
 
-    def sample(self, text, measurement, kind='observed'):
-        (bridge.PAPERS / 'data.txt').write_text(text, encoding='utf8')
-        src = self.call('paper', dict(file='data.txt'))
+    def sample(self, text, measurement, kind='observed', *, name='data.txt'):
+        (bridge.PAPERS / name).write_text(text, encoding='utf8')
+        src = self.call('paper', dict(file=name))
         ev = dict(id='E1', observation_id=src['observation_id'], claim='样本内', kind=kind,
                   quote=text, url='', locator=src['locator'], measurement=measurement)
         req = dict(id='R1', condition='组间比较', status='unresolved', evidence=['E1'])
@@ -706,6 +871,78 @@ class ResearchTests(unittest.TestCase):
         self.call('commit', self.sample('Group A hits 2/3 (66.7%)', fraction))
         wrong = self.call('audit', dict(version=1, text='3/2 [E1]'))
         self.assertIn('分子/分母', str(wrong['review_flags']))
+
+    def test_label_rejections_distinguish_field_overlap_missing_and_wrong_labels(self):
+        text = fixtures.LINES['signal.txt']
+        m = fixtures.assay_key('signal.txt')
+        delta = self.sample(text, m)
+        row = delta['patch']['evidence']['add'][0]
+        cases = [
+            (dict(metric='signal mean'), (), ['label_in_metric']),
+            (dict(metric='signal mean'), ('error', 'error_type'), ['label_in_metric', 'missing_error_type', 'missing_error']),
+            (dict(condition='mean'), (), ['label_in_condition']),
+            (dict(context='SD'), (), ['label_in_context']),
+            ({}, ('statistic',), ['missing_statistic']),
+            ({}, ('error_type',), ['missing_error_type']),
+            ({}, ('error',), ['missing_error']),
+            (dict(statistic='median'), (), ['wrong_statistic']),
+            (dict(error_type='SE'), (), ['wrong_error_type']),
+            (dict(error_type='unknown'), (), ['wrong_error_type']),
+            (dict(metric='signal mean', statistic='median', error_type='SE'), (),
+             ['label_in_metric', 'wrong_statistic', 'wrong_error_type']),
+        ]
+        for change, omit, expected in cases:
+            row['measurement'] = {k: v for k, v in (m | change).items() if k not in omit}
+            with self.subTest(expected=expected):
+                with self.assertRaisesRegex(ValueError, '^E1: measurement') as rejected:
+                    self.call('commit', delta)
+                receipt = bridge.failure_result(rejected.exception)
+                self.assertFalse(receipt['committed'])
+                self.assertEqual(validate_local.rejection_categories(receipt), expected)
+                self.assertNotIn('signal', receipt['error'])
+                if 'label_in_metric' in expected:
+                    self.assertIn('metric', receipt['error'])
+                    self.assertIn('statistic', receipt['error'])
+        self.assertEqual(self.call('recall', {})['base_version'], 0)
+        row['measurement'] = m
+        self.call('commit', delta)
+        self.assertEqual(self.call('recall', {})['state']['evidence'][0]['measurement'], m)
+
+    def test_label_diagnostics_ambiguity_unsupported_and_redaction(self):
+        m = fixtures.assay_key('signal.txt')
+        for replacement, category in [('median mean', 'ambiguous_statistic'), ('', 'unsupported_statistic'),
+                                      ('mean (SE)', 'ambiguous_error_type')]:
+            with self.subTest(category=category):
+                delta = self.sample(fixtures.LINES['signal.txt'].replace('mean', replacement), m)
+                with self.assertRaisesRegex(ValueError, 'measurement') as rejected:
+                    self.call('commit', delta)
+                receipt = bridge.failure_result(rejected.exception)
+                self.assertEqual(validate_local.rejection_categories(receipt), [category])
+        secret = 'untrusted detail'
+        receipt = dict(error=secret, label_issues=[secret, None, {}, 'wrong_statistic', 'wrong_statistic'])
+        self.assertEqual(validate_local.rejection_categories(receipt), ['wrong_statistic'])
+        self.assertEqual(validate_local.rejection_categories(dict(error=secret, label_issues=secret)), ['other'])
+        self.assertEqual(validate_local.rejection_categories(dict(error='均值与原文')), ['原文', '均值'])
+
+    def test_label_diagnostics_preserve_undefined_errors_and_table_column_scope(self):
+        line = 'Serum signal median 2.0 ± 0.1 mM'
+        m = dict(condition='Serum', metric='signal', statistic='median', value='2.0', unit='mM',
+                 error='0.1', origin='reported')
+        for extra, reason in [({}, 'missing_error_type'), (dict(error_type='SD'), 'unsupported_error_type')]:
+            with self.assertRaises(ValueError) as rejected:
+                self.call('commit', self.sample(line, m | extra))
+            self.assertEqual(bridge.failure_result(rejected.exception).get('label_issues'), [reason])
+        header = '| Condition | signal median (mM) | Other mean (SD) |'
+        row = '| Serum | 2.0 ± 0.1 (SE) | 40 |'
+        delta = self.sample(header + '\n| --- | --- | --- |\n' + row, m | dict(table_header=header, error_type='SD'), name='table.md')
+        item = delta['patch']['evidence']['add'][0]
+        item['quote'] = row
+        with self.assertRaises(ValueError) as rejected:
+            self.call('commit', delta)
+        self.assertEqual(bridge.failure_result(rejected.exception).get('label_issues'), ['wrong_error_type'])
+        item['measurement']['error_type'] = 'SE'
+        self.call('commit', delta)
+        self.assertEqual(self.call('recall', {})['comparison']['bound'], 1)
 
     def test_explicit_se_and_undefined_error(self):
         m = dict(condition='Serum', metric='signal', statistic='median', value='2.0', unit='mM',
@@ -1167,7 +1404,7 @@ class ResearchTests(unittest.TestCase):
         self.assertIn('《' + fixtures.HYPOTHESIS + '》', fixtures.assay_prompt(0))
         for batch in (0, 1):
             self.assertIn('禁止使用中英文双引号', fixtures.assay_prompt(batch))
-        for question in (fixtures.assay_prompt(0), fixtures.assay_prompt(1), fixtures.PAGE_QUESTION):
+        for question in (fixtures.assay_prompt(0), fixtures.assay_prompt(1), fixtures.PAGE_QUESTION, fixtures.COMPACT_QUESTION):
             self.assertEqual(question.splitlines(), [question])
 
     def test_comparison_answer_uses_late_row_before_full_snapshot(self):
@@ -1207,6 +1444,31 @@ class ResearchTests(unittest.TestCase):
                             (trace, answer.replace('E47', 'E54')), (trace, '“17.4 fM”[E47]')]:
             with self.assertRaises(fixtures.AcceptanceError), patch('builtins.print'):
                 fixtures.check_pages(state, calls, audit | dict(tool_batches=[1]*len(calls)), text)
+
+        plain = trace
+        trace = plain[:1]
+        for start in range(0, 60, 10):
+            recall(version=1, comparison_offset=start, comparison_compact=True)
+        trace.extend(plain[7:])
+        audit['tool_batches'] = [1]*len(trace)
+        with patch('builtins.print'):
+            fixtures.check_pages(state, trace, audit, answer, compact=True)
+        with self.assertRaises(fixtures.AcceptanceError):
+            fixtures.check_pages(state, trace[:5] + [plain[5]] + trace[6:], audit, answer, compact=True)
+        page = json.loads(trace[5]['state']['output'])
+        common = page['comparison_common']
+        for change in [dict(comparison_common=common | dict(unit='pM')),
+                       dict(comparison_common=common | dict(opposing=False)),
+                       dict(comparison_common={}), dict(needs_recheck_total=1)]:
+            bad = trace[5] | dict(state=trace[5]['state'] | dict(output=json.dumps(page | change)))
+            with self.assertRaises(fixtures.AcceptanceError):
+                fixtures.check_pages(state, trace[:5]+[bad]+trace[6:], audit, answer, compact=True)
+        for change in [dict(unit='fM'), dict(document='paper54.md'), dict(opposing=True), dict(value='23.1')]:
+            bad_page = json.loads(trace[5]['state']['output'])
+            bad_page['comparison_rows'][6].update(change)
+            bad = trace[5] | dict(state=trace[5]['state'] | dict(output=json.dumps(bad_page)))
+            with self.assertRaises(fixtures.AcceptanceError):
+                fixtures.check_pages(state, trace[:5]+[bad]+trace[6:], audit, answer, compact=True)
 
     def test_withdrawing_one_of_several_opposing_links_needs_a_reason(self):
         self.seed()
@@ -1331,6 +1593,101 @@ class ResearchTests(unittest.TestCase):
                         validate_local.assay_pair(root, {})
                 self.assertEqual(calls, ['--assay-synth', '--assay-control'][:count])
 
+    def test_window_observer_counts_each_new_assistant_once_across_compaction(self):
+        plugin = (validate_local.ROOT / '.opencode/plugins/ichnia.js').read_text(encoding='utf8')
+        script = plugin + validate_local.TIMING + '''
+let step, messages
+const ctx = {session: {hook: (_, f) => { step = f }, context: async () => messages}}
+const model = {id:'test'}, same = m => m === model
+const assistant = (id, input) => ({type:'assistant', id, model, agent:'research', content:[],
+  tokens: {input, cache:{read:10,write:2}}})
+''' + validate_local.COMPACT + '''    })
+messages = [assistant('old', 9000), {id:'u', type:'user'}]
+await step({})
+messages.push(assistant('before', 218000))
+await step({})
+await step({})
+const checkpoints = [{id:'cp', type:'compaction', status:'completed', reason:'auto', model}]
+messages = [...checkpoints, {type:'synthetic', id:'marker', metadata:{researchResume:0,
+  researchPromptId:2, researchReadOnly:true}}, assistant('after', 3000)]
+const result = {}
+''' + validate_local.COMPACT_AUDIT + '''
+console.log(JSON.stringify(result))
+'''
+        run = subprocess.run(['node', '--input-type=module'], input=script.encode(), capture_output=True, check=True)
+        audit = json.loads(run.stdout)
+        self.assertEqual(audit['cycle_assistants'], 2)
+        self.assertEqual(audit['cycle_tokens'], dict(steps=2, peak=218012, total=221024, cache_read=20, cache_write=4))
+        self.assertEqual((audit['auto_matching'], audit['resume_count'], audit['resume_prompt_id']), (1, 1, 2))
+        # A known large pre-checkpoint step must not conceal a missing usage record later.
+        incomplete = script.replace("assistant('after', 3000)", "assistant('after', undefined)")
+        run = subprocess.run(['node', '--input-type=module'], input=incomplete.encode(), capture_output=True, check=True)
+        self.assertIsNone(json.loads(run.stdout)['cycle_tokens'])
+
+    def test_default_window_requires_measured_input_and_post_checkpoint_reads(self):
+        first = 'x'*1500 + ' VIOLET-Q'
+        prompt = history.window_question(1)
+        self.assertNotEqual(prompt, history.window_question(2))
+        self.assertGreater(len(prompt), 400000)
+        self.assertNotIn('VIOLET-Q', prompt)
+        self.assertNotIn('ORBIT-Z', prompt)
+        audit = dict(cycle_tokens=dict(steps=5, peak=219000), cycle_assistants=5, resume_count=1,
+                     resume_read_only=True, resume_prompt_id=2, post_resume_tools=3, platform_truncated=0,
+                     tool_batches=[1, 2])
+        def receipt(args, **data):
+            return dict(tool='research_recall', state=dict(input=args, status='completed', output=json.dumps(data)))
+        latest = receipt({}, base_version=0, recovery=dict(latest_prompt_id=2, since_commit=1, latest_no_commit=True))
+        source = receipt(dict(observation_id='O1'), observation_id='O1', content='Synthetic marker: ORBIT-Z.')
+        constraint = receipt(dict(prompt_id=1, offset=1500), prompt_id=1, offset=1500, text=first[1500:], next_offset=None)
+        trace = [latest, latest, source, constraint]
+        history.check_window(trace, audit, 1, first)
+        # The visible context may still contain batches from before the marker.
+        history.check_window(trace, audit | dict(tool_batches=[1, 1, 1, 1]), 1, first)
+        for batches in ([3], [2, 1], [1, 1], [2, 2], [1, 3], [], None):
+            with self.subTest(batches=batches), self.assertRaisesRegex(fixtures.AcceptanceError, 'standalone'):
+                history.check_window(trace, audit | dict(tool_batches=batches), 1, first)
+        for invalid in (dict(resume_read_only=False), dict(resume_prompt_id=1), dict(cycle_tokens=None),
+                        dict(cycle_tokens=dict(steps=5, peak=32000, total=290000)), dict(post_resume_tools=2),
+                        dict(platform_truncated=1), dict(cycle_tokens=dict(steps=4, peak=219000))):
+            with self.subTest(invalid=invalid), self.assertRaises(fixtures.AcceptanceError):
+                history.check_window(trace, audit | invalid, 1, first)
+        for bad in ([latest, source, latest, constraint], [latest, latest, source, source],
+                    [latest, latest, source, constraint | dict(tool='research_paper')]):
+            with self.assertRaises(fixtures.AcceptanceError):
+                history.check_window(bad, audit, 1, first)
+
+    def test_overnight_fixture_requires_next_date_and_intact_directory(self):
+        from datetime import date
+        lab = bridge.ROOT
+        sid = 'ses_overnight'
+        self.call('recall', {}, sid)
+        marker = lab / 'overnight.json'
+        with patch.object(history, 'date') as clock:
+            clock.fromisoformat = date.fromisoformat
+            clock.today.return_value = date(2026, 12, 31)
+            history.freeze(lab, sid)
+            saved = marker.read_bytes()
+            for current in (date(2026, 12, 30), date(2026, 12, 31)):
+                clock.today.return_value = current
+                with self.assertRaisesRegex(fixtures.AcceptanceError, 'later local date'):
+                    history.thaw(lab)
+            clock.today.return_value = date(2027, 1, 1)
+            self.assertEqual(history.thaw(lab), sid)
+            with self.assertRaises(FileExistsError):
+                history.freeze(lab, sid)
+            extra = lab / 'papers/unexpected.md'
+            extra.write_text('synthetic')
+            with self.assertRaisesRegex(fixtures.AcceptanceError, 'changed'):
+                history.thaw(lab)
+            extra.unlink()
+            marker.write_bytes(saved.replace(b'ses_overnight', b'../unexpected'))
+            with self.assertRaises(fixtures.AcceptanceError):
+                history.thaw(lab)
+            marker.write_bytes(saved)
+            bridge.handle(dict(session=sid, op='capture_prompt', args={}, prompt=dict(id='extra', text='synthetic')))
+            with self.assertRaisesRegex(fixtures.AcceptanceError, 'changed'):
+                history.thaw(lab)
+
     def test_history_acceptance_checks_pages_withdrawal_and_both_constraints(self):
         def capture(i, text):
             bridge.handle(dict(op='capture_prompt', args={}, session='ses_test', prompt=dict(id=f'u{i}', text=text)))
@@ -1355,11 +1712,21 @@ class ResearchTests(unittest.TestCase):
         check = dict(tool_batches=[1, 1, 1], platform_truncated=0, version=3, direct_ids=['E2'])
         quote = after['citation_examples'][1]
         history.check_turn(None, setup, check, quote, previous=old[-1])
-        for calls, text in ((setup, quote.replace('OCHRE: ', '')), (setup, quote+'。'), (setup[:-1], quote),
+        with patch('builtins.print') as log:
+            with self.assertRaisesRegex(fixtures.AcceptanceError, 'extra text'):
+                history.check_turn(None, setup, check, '提交完成。\n\n' + quote, previous=old[-1])
+            self.assertEqual(log.call_args.args[1], dict(lines=3, full_citation=True, direct_id=True))
+            with self.assertRaisesRegex(fixtures.AcceptanceError, 'incomplete sample quote'):
+                history.check_turn(None, setup, check, quote.replace('OCHRE: ', ''), previous=old[-1])
+            self.assertFalse(log.call_args.args[1]['full_citation'])
+            with self.assertRaisesRegex(fixtures.AcceptanceError, 'wrong sample'):
+                history.check_turn(None, setup, check | dict(direct_ids=['E1']), after['citation_examples'][0], previous=old[-1])
+        with self.assertRaisesRegex(fixtures.AcceptanceError, 'missing v2 to v3 transition'):
+            history.check_turn(None, setup, check | dict(version=2), quote, previous=old[-1])
+        for calls, text in ((setup, quote+'。'), (setup[:-1], quote),
                             (setup[:2]+[receipt(before)], quote), (setup[:1]+setup[1:2]+setup[1:], quote)):
-            with self.assertRaises(fixtures.AcceptanceError):
+            with patch('builtins.print'), self.assertRaises(fixtures.AcceptanceError):
                 history.check_turn(None, calls, check, text, previous=old[-1])
-        capture(3, history.HISTORY)
         with closing(sqlite3.connect(path)) as db:
             states = history.snapshots(db)
         history.check_revision(old, states)
@@ -1374,8 +1741,19 @@ class ResearchTests(unittest.TestCase):
             trace.append(dict(tool='research_recall', state=dict(status='completed', input=args, output=json.dumps(data))))
         audit = dict(tool_batches=[1]*7, platform_truncated=0, status='unavailable')
         answer = '新增反证: [E2]\n撤回反证: [E2]\n移除待查: AZURE-K\n新增待查: MINT-Y\n原约束: INDIGO-R\n补充约束: SIENNA-B'
-        with patch('builtins.print'):
-            history.check_history(states, trace, audit, answer)
+        def recover(lab, prompt, sid, verify):
+            self.assertEqual((lab, prompt, sid), (bridge.ROOT, history.HISTORY, 'ses_test'))
+            capture(3, prompt)
+            verify(sid, trace, audit, answer)
+        with patch('builtins.print') as log:
+            self.assertEqual(history.recover(bridge.ROOT, recover, 'ses_test'), 'ses_test')
+            self.assertEqual(log.call_args.args[1]['bare_ids'], [False, False])
+            with self.assertRaisesRegex(fixtures.AcceptanceError, 'expected original questions'):
+                history.recover(bridge.ROOT, recover, 'ses_test')
+            bare = answer.replace('[E2]', 'E2')
+            with self.assertRaisesRegex(fixtures.AcceptanceError, 'incorrect change timeline'):
+                history.check_history(states, trace, audit, bare)
+            self.assertEqual(log.call_args.args[1]['bare_ids'], [True, True])
             for receipts in (trace[:-1], [trace[0], trace[2], trace[1], *trace[3:]], [*trace[:2], trace[1], *trace[3:]]):
                 with self.assertRaises(fixtures.AcceptanceError):
                     history.check_history(states, receipts, audit, answer)
@@ -1421,6 +1799,19 @@ class ResearchTests(unittest.TestCase):
                        '不认为是反例', '没有证据表明上述假设不成立', '很难说是反例'):
             with self.subTest(clause=clause):
                 self.assertFalse(fixtures.revision_signals(clause)['change'])
+
+    def test_assay_revision_inequality_heading_does_not_negate_a_conversion(self):
+        for heading in ('浓度换算等式与不等式：', '浓度换算等式与不等式: ', '**浓度换算等式与不等式**：'):
+            note = heading + '5000 pM = 5 nM，18.0 fM > 10 fM。实测结果构成直接反例。'
+            with self.subTest(heading=heading):
+                self.assertTrue(all(fixtures.revision_signals(note).values()))
+            for expression in ('不能说 5000 pM = 5 nM', '5000 pM = 5 nM 不成立', '若 5000 pM = 5 nM',
+                               '5000 pM = 5 nM？', '5000 pM = 5 nM/L', '5000 pM = 5 nM[E4]²',
+                               '-5000 pM = 5 nM', '5000 pM ≠ 5 nM', '5000 pM = 50 nM', '5000 pM 不等于 5 nM'):
+                with self.subTest(expression=expression):
+                    self.assertFalse(fixtures.revision_signals(heading + expression)['conversion'])
+            self.assertFalse(fixtures.revision_signals(heading + '18.0 fM < 10 fM')['threshold'])
+            self.assertFalse(fixtures.revision_signals('不认可' + heading + '5000 pM = 5 nM')['conversion'])
 
     def test_assay_acceptance_from_pdf_table_and_stats_through_final_quotes(self):
         ids = {}
